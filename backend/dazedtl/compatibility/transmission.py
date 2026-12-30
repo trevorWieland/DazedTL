@@ -141,7 +141,13 @@ def resendable(tries, error):
     reached the provider."""
     if not tries:
         return False
-    status, outcome = ended(tries, error)
+    return temporary(*ended(tries, error))
+
+
+def temporary(status, outcome):
+    """An unbilled outcome that another try can pass. Guided requires
+    transport observations. Assistant-led's single-send client also has
+    a provider status when the transport was unobserved (ended)."""
     return outcome in {"unreached", "failed"} or (
         outcome == "refused" and status == RATE_LIMITED
     )

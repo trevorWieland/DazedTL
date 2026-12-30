@@ -133,6 +133,22 @@ class WorkerStart(TypedDict):
     prompt: str
 
 
+class BudgetApproval(TypedDict):
+    limit_cents: int
+    retry_uncertain: bool
+
+
+class ProjectBudget(BudgetApproval):
+    id: str
+    scope: str
+    status: Literal["active", "paused", "revoked"]
+    reason: str
+    # USD, including fractional cents.
+    spent: float
+    reserved: float
+    remaining: float
+
+
 class TranslationJob(TypedDict):
     id: str
     project_id: str
@@ -147,6 +163,10 @@ class TranslationJob(TypedDict):
     updated: str
     mode: NotRequired[Literal["agent", "live", "batch"] | None]
     quote: TranslationQuote | None
+    covered_by_budget: NotRequired[bool]
+    budget_revoked: NotRequired[bool]
+    budget_paused: NotRequired[bool]
+    supports_uncertain_retry: NotRequired[bool]
     approval_token: str
     approved: bool
     app_approved_at: str | None

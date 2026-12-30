@@ -55,11 +55,11 @@ Which comments players read comes from the plugins the game loads ([rpgmaker_mar
 ### Estimates and approval
 
 - Each phase binds its estimate to source, scope, provider, pricing, guidance and layout; estimate workspaces are temporary and never enter history or supply translations.
-- Paid work needs a matching estimate, whose inputs are checked again before a one-use approval submits it under the API lock.
-- Approved work is saved before its worker starts, and its frozen request stays authoritative for recovery, never silently rebuilt.
-- Navigation never submits work, approval alone never establishes success, and a cancelled late reply cannot open a review or start paid work; new remaining work and a Live resume, which pays for unfinished files without a new estimate, need their own review.
+- Each submission rechecks its estimate and consumes one approval under the API lock.
+- Recovery uses the frozen request saved before launch.
+- Navigation and cancelled replies never submit work. Approval never establishes success. Guided reviews remaining work and paid Live resumes separately.
 - Translate reopens the phase's latest estimate while it is current by the [freshness](../backend/dazedtl/engine/util/freshness.py) rule, so declining a review costs no second estimate.
-- A saved figure is priced again only by rule: a model switch reprices an estimate whose requests stay the same ([repricing](../backend/dazedtl/translation/repricing.py)), and a pricing fix names the routes it changes in `ROUTE_PRICE_RULES` in [provider_costs](../backend/dazedtl/engine/util/provider_costs.py), so figures on those routes are priced again from their counts or read outdated, while a fix to a Live price changes no saved figure; an approved run keeps its approved price.
+- Changing models [reprices](../backend/dazedtl/translation/repricing.py) unchanged requests. Pricing fixes name affected routes in [ROUTE_PRICE_RULES](../backend/dazedtl/engine/util/provider_costs.py). Saved figures there are repriced from counts or marked outdated. Live price fixes leave saved figures unchanged. Approved runs retain their prices.
 - A change to how output tokens are counted outdates estimates: `RUN_VERSION` or `ESTIMATE_VERSION` for Guided, `OUTPUT_RULES_VERSION` in [estimate_prices](../backend/dazedtl/compatibility/estimate_prices.py) for Assistant-led.
 - Both methods price by one rule: estimates and quotes through [estimate_prices](../backend/dazedtl/compatibility/estimate_prices.py), and each Live response's usage, cache reads and writes included, through `usage_cost` in [provider_costs](../backend/dazedtl/engine/util/provider_costs.py).
   Batch cache hits are best effort, so a Batch whose provider caches prompts is priced as a range.
@@ -97,7 +97,7 @@ Among them:
 
 ### Batch execution and recovery
 
-- Uncertain work is never sent again automatically, and a restart needs no second approval for an unchanged approved queue.
+- Uncertain Batch submissions never repeat automatically. Restarting an unchanged approved queue needs no further approval.
 - A Batch approval binds the whole frozen queue and plan; only its worker advances it, and the [Batch monitor](../backend/dazedtl/translation/batch_monitor.py) restarts that worker after an interruption and collects results whatever screen is open.
 - Explicit stops, provider cancellations, changed scope and uncertain submissions stop automatic continuation; newer overlapping runs stop it and Resume.
 - A request reads as never sent only with evidence from the [submission journal](../backend/dazedtl/compatibility/batch_continuation.py) or the [transport observer](../backend/dazedtl/compatibility/transmission.py), and a Live request reads failed rather than uncertain only when no try of it can have been billed.
@@ -217,14 +217,15 @@ Resync archives a file's working copy, staged outputs and cache, and advances it
 #### Assistant-led
 
 - Assistant-led's starting prompt runs the whole method without the user: it asks only for spending approval, a missing API connection, denied access or a decision no source evidence settles, and a check it cannot make stays pending instead of stopping the run.
-- Its API run panel holds the assistant's estimate, and its button is the only approval, offered once the extraction phase has no holder ([preparing](../backend/dazedtl/translation/phases.py)): the helper resumes only runs approved there, and a newer estimate replaces the one waiting ([newest_estimate](../backend/dazedtl/translation/jobs.py)).
+- Its API panel offers the [latest estimate](../backend/dazedtl/translation/jobs.py) after [extraction](../backend/dazedtl/translation/phases.py). Only the user approves a quote or [project budget](../backend/dazedtl/translation/project_budget.py). The helper can start covered estimates with matching settings. Sending declined Assistant only lines to an API always needs separate approval.
+  Workers reserve each attempt under lock, reconcile usage and retain unknown costs. [Retries](../backend/dazedtl/translation/budget_retries.py) of uncertain Live calls require separate consent. Guided's file workers lack this reservation step.
 - New games start on API Batch, since the assistant's own plan pays for every turn.
 - In both methods, a Batch the connection can't run shows and runs as Live, with the reason beside the choice ([runnable_mode](../backend/dazedtl/settings/execution.py)), and the saved choice stays.
 - Start over is one checkpoint back to the original game's current version, so the attempt stays in Git history; what Git doesn't keep moves to `.dazedtl/archived`, settings stay, guidance stays unless the user lets it go, and only the user can start it.
 
 #### Manual and translation files
 
-- [Manual](../app/src/features/translation/ManualTranslation.tsx) runs on Assistant-led's machinery: its loaded file becomes the units organize packs, and the API run panel's button is the only approval; the [translation contract](translation-contract.md#translation-files) says what its runs leave out.
+- [Manual](../app/src/features/translation/ManualTranslation.tsx) shares these approvals and packs its [loaded file](translation-contract.md#translation-files) as source units.
 - Each method's pages show only its current runs (`own` in `job_views`): not another method's, one an import superseded, or a finished Manual run of an earlier file.
 - A [translation file](../backend/dazedtl/translation/exchange.py) exports and imports a project's lines in every method through one line set per method; an import never writes the game, only accepted results or Guided's working copies, which Apply publishes.
 

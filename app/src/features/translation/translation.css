@@ -50,6 +50,7 @@
   margin: var(--space-4) 0 0;
   font-size: var(--font-control);
 }
+.status-panel-body > .budget-review,
 .translation-metrics + .action-control,
 .translation-cost-review + .action-control,
 .translation-metrics + .feedback,

@@ -1,5 +1,5 @@
 {
-  "version": "0aac055152aea63e",
+  "version": "81f05dc34acdf787",
   "methods": {
     "workspace_snapshot": {
       "refresh": false,
@@ -387,6 +387,14 @@
     },
     "translation_release": {
       "refresh": false,
+      "duringClose": false
+    },
+    "project_budget_revoke": {
+      "refresh": true,
+      "duringClose": false
+    },
+    "project_budget_resume": {
+      "refresh": true,
       "duringClose": false
     },
     "translation_start": {

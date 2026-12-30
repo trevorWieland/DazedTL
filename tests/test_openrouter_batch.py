@@ -14,6 +14,7 @@ from dazedtl.api.contracts.validation import _close_contracts
 from dazedtl.compatibility import openrouter_batch as batch
 from dazedtl.compatibility import openrouter_pricing
 from dazedtl.settings import openrouter, providers
+from dazedtl.translation import project_budget
 from dazedtl.translation.files import digest, read_json
 from dazedtl.translation.requests import quote
 from pydantic import TypeAdapter
@@ -73,6 +74,56 @@ QUOTED = (108 * 0.8 + 250 * 3) / 1_000_000
 class OpenRouterQuoteTests(unittest.TestCase):
     """A quote reads the real engine and needs none of the Batch tests'
     stand-ins."""
+
+    def test_byok_keeps_the_inference_reserve_until_the_upstream_bill_is_known(self):
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            job = {
+                "id": "run",
+                "project_id": "project",
+                "configuration": {
+                    "mode": "batch",
+                    "model": MODEL,
+                    "provider": "openrouter",
+                },
+                "plan_sha256": "plan",
+                "quote": {"route": "openrouter", "cost": 0.04},
+            }
+            project_budget.authorize(
+                SimpleNamespace(workspace=workspace, authorize=lambda _: None),
+                job,
+                {"limit_cents": 5, "retry_uncertain": False},
+            )
+            # The fee alone doesn't establish a free upstream call. An
+            # explicit zero does, and non-BYOK jobs incur only the fee.
+            for identity, reported in enumerate(
+                (
+                    {"is_byok": True, "cost": 0},
+                    {
+                        "is_byok": True,
+                        "cost": 0.001,
+                        "cost_details": {"upstream_inference_cost": -1},
+                    },
+                    {
+                        "is_byok": True,
+                        "cost": 0.001,
+                        "cost_details": {"upstream_inference_cost": 0},
+                    },
+                    {"cost": 0.003},
+                )
+            ):
+                ids = [str(identity)]
+                self.assertTrue(project_budget.reserve_send(workspace, job, ids, 0.01))
+                receipt = batch.usage({"usage": reported}, [])
+                project_budget.account_batch(workspace, job, ids, {}, receipt)
+            view = project_budget.view(workspace, "project")
+            self.assertEqual(
+                (view["spent"], view["reserved"], view["remaining"]),
+                (0.005, 0.02, 0.025),
+            )
+            self.assertFalse(
+                project_budget.reserve_send(workspace, job, ["extra"], 0.026)
+            )
 
     def test_quotes_use_absolute_batch_rates_once(self):
         # Input/output discounts can differ. An estimate may not halve

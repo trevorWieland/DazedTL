@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { approvalUntold } from "../app/src/features/translation/apiRun.ts";
+import { budgetEntry, canUseBudget } from "../app/src/features/runs/budget.ts";
 import type {
   GuidedState,
   Job,
@@ -178,6 +180,49 @@ test("Lines shows the run that waits for the user before a newer one that only r
   assert.equal(projectStrip(guidedProject, snapshot(guided))?.run, "newer");
 });
 
+test("a project budget covers the full quote in exact cents and only explicitly allows uncertain retries", () => {
+  assert.ok(canUseBudget(apiRun({})));
+  assert.ok(!canUseBudget(apiRun({ finishes: "declined" })));
+  assert.deepEqual(budgetEntry("0.29", 0.29, false).approval, {
+    limit_cents: 29,
+    retry_uncertain: false,
+  });
+  assert.deepEqual(budgetEntry("5.6", 5.59999, true).approval, {
+    limit_cents: 560,
+    retry_uncertain: true,
+  });
+  for (const amount of [
+    "",
+    "0",
+    "-1",
+    "0.29",
+    "1.001",
+    "2e3",
+    "1,50",
+    "1000000.01",
+  ]) {
+    const result = budgetEntry(amount, 0.290001, true);
+    assert.ok(result.warning, amount);
+    assert.equal(result.approval, undefined);
+  }
+});
+
+test("only a per-quote approval can leave the assistant waiting for the user to relay it", () => {
+  const run = apiRun({
+    status: "running",
+    approved: true,
+    app_approved_at: "2026-12-01T09:01:00Z",
+  });
+  const earlier = "2026-12-01T09:00:00Z";
+  assert.ok(approvalUntold(run, earlier));
+  assert.ok(!approvalUntold(run, run.app_approved_at));
+  for (const status of ["running", "waiting", "complete"]) {
+    assert.ok(
+      !approvalUntold({ ...run, status, budget_revoked: false }, earlier),
+    );
+  }
+});
+
 test("an Assistant-led estimate is approved at once only where its cost shows", () => {
   const quote = apiRun({});
   const away = assistantStrip(quote, idle)!;
@@ -186,6 +231,14 @@ test("an Assistant-led estimate is approved at once only where its cost shows", 
   const shown = assistantStrip(quote, idle, true)!;
   assert.equal(shown.actions[0].label, "Approve and start Live");
   assert.doesNotMatch(shown.detail, /\$/);
+  const covered = assistantStrip(
+    apiRun({ covered_by_budget: true }),
+    idle,
+    true,
+  )!;
+  assert.equal(covered.status, "idle");
+  assert.equal(covered.actions[0].kind, "approve");
+  assert.doesNotMatch(covered.actions[0].label, /Approve/);
   // Another run working, an outdated estimate and a superseded one can't
   // be approved.
   assert.equal(
@@ -213,6 +266,57 @@ test("an Assistant-led estimate is approved at once only where its cost shows", 
     "Pause at the next safe point",
     "Cancel unsent requests",
   ]);
+  const paused = apiRun({
+    approved: true,
+    status: "stopped",
+    budget_paused: true,
+    held_back: true,
+  });
+  assert.deepEqual(labels(assistantStrip(paused, idle)!.actions), [
+    "Cancel unsent requests",
+  ]);
+  const submitted = assistantStrip(
+    {
+      ...paused,
+      held_back: false,
+      mode: "batch",
+      batches: [{ id: "a", state: "submitted", requests: 1 }],
+    },
+    idle,
+  )!;
+  assert.equal(submitted.actions[0].kind, "resume");
+  const revoked = assistantStrip(
+    apiRun({
+      approved: true,
+      budget_revoked: true,
+      status: "stopped",
+      held_back: true,
+    }),
+    idle,
+  )!;
+  assert.deepEqual(labels(revoked.actions), ["Cancel unsent requests"]);
+  // The final request may be in flight, saved just before a crash, or
+  // failed before a retry was stopped. The run still needs to finish.
+  for (const [status, counts] of [
+    ["interrupted", { sending: 1 }],
+    ["interrupted", { accepted: 1 }],
+    ["stopped", { failed: 1 }],
+  ] as const) {
+    const unfinished = assistantStrip(
+      apiRun({
+        approved: true,
+        status,
+        budget_revoked: true,
+        held_back: false,
+        counts,
+      }),
+      idle,
+    )!;
+    assert.deepEqual(
+      unfinished.actions.map((item) => item.kind),
+      ["resume"],
+    );
+  }
   const unsure = assistantStrip(
     apiRun({
       approved: true,

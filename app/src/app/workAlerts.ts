@@ -171,7 +171,11 @@ function needs(snapshot: WorkspaceSnapshot, projectId: string) {
       found.set("done", "Your assistant finished the translation");
     for (const job of attemptJobs(translation))
       if (job.kind === "translation" && approvableQuote(job))
-        if (!estimateOutdated(job))
+        if (
+          !estimateOutdated(job) &&
+          !job.covered_by_budget &&
+          !job.budget_paused
+        )
           found.set(
             `quote:${job.id}`,
             "An API estimate waits for your approval",

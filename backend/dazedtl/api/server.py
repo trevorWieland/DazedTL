@@ -9,6 +9,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -38,7 +39,7 @@ from dazedtl.settings import language_pair, preferences
 from dazedtl.settings.store import Settings
 from dazedtl.storage import WorkspaceLock
 from dazedtl.system import private_stdin
-from dazedtl.translation import derived, launch_check
+from dazedtl.translation import derived, launch_check, project_budget
 from dazedtl.translation.assistant_tasks import AssistantTasks
 from dazedtl.translation.exchange import Exchange
 from dazedtl.translation.files import read_json
@@ -342,7 +343,7 @@ class Application:
     def snapshot(self):
         state = self.state()
         project = state["project"]
-        current = legacy = None
+        current = legacy = budget = None
         error = ""
         foreign = {}
         plugins, plugin_error = None, ""
@@ -361,6 +362,7 @@ class Application:
         if project and project["available"]:
             try:
                 current = self.translation.state(project["id"])
+                budget = project_budget.view(self.workspace, project["id"])
                 project["method"] = working_method(
                     project,
                     bool(
@@ -393,6 +395,8 @@ class Application:
                             if outdated
                             else "Estimate may still change"
                             if job.get("preparing")
+                            else "Estimate covered by project budget"
+                            if job.get("covered_by_budget")
                             else "Estimate needs your approval",
                             detail=(
                                 "Estimate again on Progress."
@@ -402,6 +406,8 @@ class Application:
                             if outdated
                             else "Your assistant is still preparing the text."
                             if job.get("preparing")
+                            else "Start it on Progress."
+                            if job.get("covered_by_budget")
                             else "Approve it on Progress.",
                         )
                     else:
@@ -562,6 +568,7 @@ class Application:
             "assistantTasks": assistant_tasks,
             "compareOperations": compare,
             "translation": current,
+            "budget": budget,
             "translationError": error,
             "guided": legacy,
             "images": images,
@@ -1263,7 +1270,12 @@ def routes(app):
             getattr(app.images, name),
             lambda value, _params: value,
         )
-    # Absent from the helper's methods: only the user starts a project over.
+    # Only the user manages spending authority or starts a project over.
+    for action in ("resume", "revoke"):
+        methods["project_budget_" + action] = (
+            partial(app.translation.budget_update, revoke=action == "revoke"),
+            lambda value, _params: value,
+        )
     methods["project_start_over"] = (
         app.translation.start_over,
         lambda value, _params: value,

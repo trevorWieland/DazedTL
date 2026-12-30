@@ -8,7 +8,11 @@
 import { useState, useSyncExternalStore, type ReactNode } from "react";
 import { MoreHorizontal } from "lucide-react";
 import { api } from "../../api/client";
-import type { BatchCancellation, TranslationJob } from "../../api/contracts";
+import type {
+  BatchCancellation,
+  BudgetApproval,
+  TranslationJob,
+} from "../../api/contracts";
 import { useApplication } from "../../app/ApplicationProvider";
 import { flushDrafts } from "../../state/leaveGuards";
 import { useAction } from "../../state/useAction";
@@ -26,7 +30,14 @@ import { StatusIcon } from "../../ui/StatusIcon";
 import { plural } from "../../ui/displayText";
 import { TranslationCost } from "../guided/TranslationReview";
 import type { GuidedIntent } from "../guided/workspace/model";
-import type { RunAction, Strip, StripAction } from "./runsView";
+import { canUseBudget } from "./budget";
+import { useBudgetChoice, type BudgetChoice } from "./ProjectBudget";
+import {
+  startLabel,
+  type RunAction,
+  type Strip,
+  type StripAction,
+} from "./runsView";
 
 // Runs with an action in flight, as `${project}:${run}`, on every screen.
 const held = new Set<string>();
@@ -68,13 +79,21 @@ function useRunAction(hold: string) {
  * starts its approved work again: what Approve and Resume send everywhere. */
 async function startRun(
   projectId: string,
-  run: Pick<TranslationJob, "id" | "approved" | "approval_token">,
+  run: Pick<
+    TranslationJob,
+    "id" | "approved" | "approval_token" | "covered_by_budget" | "finishes"
+  >,
+  budget?: BudgetApproval,
 ) {
   await flushDrafts();
+  const eligible = canUseBudget(run);
   await api.translation.start(
     projectId,
     run.id,
-    run.approved ? "" : run.approval_token,
+    run.approved || (eligible && run.covered_by_budget)
+      ? ""
+      : run.approval_token,
+    eligible ? budget : undefined,
   );
 }
 
@@ -317,22 +336,26 @@ function ApproveDialog({
   error: string;
   disabled?: string;
   close: () => void;
-  approve: () => void;
+  approve: (budget?: BudgetApproval) => void;
 }) {
+  const choice = useBudgetChoice(run);
   return (
     <Modal
-      label="Approve estimate"
+      label={run.covered_by_budget ? "Start within budget" : "Approve estimate"}
       size="md"
       className="translation-review"
       dismissible={!busy}
       onDismiss={close}
     >
       <DialogHeader
-        title="Approve this estimate?"
-        description={`${run.quote?.model ?? ""} · nothing is sent until you approve`}
+        title={
+          run.covered_by_budget ? "Start this run?" : "Approve this estimate?"
+        }
+        description={run.quote?.model}
       />
       <DialogBody>
         <EstimateCost run={run} />
+        {choice.fields}
       </DialogBody>
       <ActionBar feedback={<Message message={error || disabled || ""} />}>
         <Button disabled={busy} onClick={close}>
@@ -341,12 +364,10 @@ function ApproveDialog({
         <Button
           variant="primary"
           pending={busy}
-          disabled={!!disabled}
-          onClick={approve}
+          disabled={!!disabled || choice.disabled}
+          onClick={() => approve(choice.approval)}
         >
-          {run.mode === "live"
-            ? "Approve and start Live"
-            : "Approve and submit Batch"}
+          {choice.label ?? startLabel(run)}
         </Button>
       </ActionBar>
     </Modal>
@@ -396,7 +417,7 @@ export function useRunControls({
   run,
   actions,
   review,
-  costInView = false,
+  inline,
   label,
 }: {
   projectId: string;
@@ -404,7 +425,7 @@ export function useRunControls({
   actions: readonly StripAction[];
   review?: RunReview;
   /** The estimate's cost shows beside the controls, so Approve starts. */
-  costInView?: boolean;
+  inline?: BudgetChoice;
   /** Names the run for the menu's screen-reader label. */
   label: string;
 }): {
@@ -462,8 +483,10 @@ export function useRunControls({
           }),
         );
       case "approve":
-        if (!costInView) return setDialog({ kind: "approve" });
-        return job && go(() => startRun(projectId, job));
+        if (!inline) return setDialog({ kind: "approve" });
+        if (!inline.disabled && job)
+          return go(() => startRun(projectId, job, inline.approval));
+        return;
       case "resume":
         return job && go(() => startRun(projectId, job));
       case "pause":
@@ -488,6 +511,7 @@ export function useRunControls({
       "dialog",
     );
   const dialogError = action.key === "dialog" ? action.error : "";
+  const approval = actions.find((item) => item.kind === "approve");
   const primary =
     actions.find((item) => item.needsYou && !item.disabled) ?? actions[0];
   const rest = actions.filter((item) => item !== primary);
@@ -515,16 +539,20 @@ export function useRunControls({
           // Only Progress, where the cost shows, starts the run as its next
           // step; elsewhere the screen keeps its own primary.
           variant={
-            costInView && ["approve", "resume"].includes(primary.kind)
+            inline && ["approve", "resume"].includes(primary.kind)
               ? "primary"
               : "default"
           }
-          disabled={action.busy || !!primary.disabled}
+          disabled={
+            action.busy ||
+            !!primary.disabled ||
+            (primary.kind === "approve" && inline?.disabled)
+          }
           title={primary.disabled}
           pending={action.busy && action.key === primary.kind}
           onClick={() => act(primary)}
         >
-          {primary.label}
+          {(primary.kind === "approve" && inline?.label) || primary.label}
         </Button>
       )}
       <Menu
@@ -568,14 +596,14 @@ export function useRunControls({
           }
         />
       )}
-      {dialog?.kind === "approve" && job && (
+      {dialog?.kind === "approve" && job && approval && (
         <ApproveDialog
           run={job}
           busy={action.busy}
           error={dialogError}
-          disabled={actions.find((item) => item.kind === "approve")?.disabled}
+          disabled={approval.disabled}
           close={() => setDialog(null)}
-          approve={() => confirm(() => startRun(projectId, job))}
+          approve={(budget) => confirm(() => startRun(projectId, job, budget))}
         />
       )}
       {dialog?.kind === "attach" && (
@@ -625,19 +653,19 @@ export function RunStrip({
   projectId,
   strip,
   review,
-  costInView,
+  inline,
 }: {
   projectId: string;
   strip: Strip;
   review?: RunReview;
-  costInView?: boolean;
+  inline?: BudgetChoice;
 }) {
   const { controls, error, notice } = useRunControls({
     projectId,
     run: strip.run,
     actions: strip.actions,
     review,
-    costInView,
+    inline,
     label: strip.title,
   });
   // A result reads in place of the detail: a failure until the next

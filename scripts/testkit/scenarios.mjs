@@ -4499,6 +4499,112 @@ const organizedEnd = (page, state) =>
     5 * 60_000,
   );
 
+const projectBudget = [
+  reorganized[0],
+  assistantLed[1],
+  [
+    "Approve one Live budget, recover a lost reply and account for both attempts",
+    async ({ page, state }) => {
+      const settings = await page.call("settings_get");
+      await page.call("settings_save", {
+        revision: settings.revision,
+        connection_id: settings.activeConnectionId,
+        values: settings.values,
+        model_options: {
+          ...settings.modelOptions,
+          [model]: {
+            ...settings.modelOptions[model],
+            inputRate: 1,
+            outputRate: 4,
+          },
+        },
+      });
+      await assistant(page, state, "organize", "--complete");
+      await openProgress(page);
+      await until("approval to be available", () =>
+        page.locate("Approve and start Live"),
+      );
+      await page.click("Set a project budget");
+      if (await page.locate(/^Approve/))
+        throw new Error("A blank budget allows spending.");
+      await page.type('.budget-review input[type="text"]', "1.50");
+      await page.click("Retry lost Live replies once");
+      await page.shot(path.join(state.work, "logs", "budget-approval.png"));
+      const app = { root: state.root, inspect: state.app.inspect };
+      const [width, height] = await page.evaluate("[outerWidth,outerHeight]");
+      await page.resize(900, 520, app);
+      await page.locate("Retry lost Live replies once");
+      await page.shot(path.join(state.work, "logs", "budget-small.png"));
+      await page.resize(width, height, app);
+      const sent = requestCount(state);
+      const chats = () =>
+        recordedRequests(path.join(state.work, "provider"))
+          .slice(sent)
+          .filter((item) => item.route === "/chat/completions");
+      standIn(state, { unsure: [""] });
+      await page.click("Approve $1.50 budget");
+      await until("a lost reply", () => chats()[0]?.status === 502);
+      standIn(state, { unsure: [] });
+      const run = await organizedEnd(page, state);
+      const [lost, retry] = chats();
+      if (
+        run.status !== "complete" ||
+        retry?.status !== 200 ||
+        JSON.stringify(lost.body) !== JSON.stringify(retry.body)
+      )
+        throw new Error(
+          `Run ${run.id}: ${run.status}, ${run.message}. Expected a retry of the lost reply.`,
+        );
+      await page.waitText("Project budget · active");
+      await page.shot(path.join(state.work, "logs", "budget-progress.png"));
+      const { budget } = await page.call("workspace_snapshot");
+      if (
+        budget?.limit_cents !== 150 ||
+        !budget.retry_uncertain ||
+        budget.spent <= 0 ||
+        budget.reserved <= 0 ||
+        budget.remaining >= 1.5 - budget.spent
+      )
+        throw new Error(`The budget lost a charge: ${JSON.stringify(budget)}`);
+    },
+  ],
+  // Reuse the glossary edit that re-quotes the lines left in Japanese.
+  reorganized.at(-1),
+  [
+    "Start the remaining lines with the project helper without a second approval, then revoke the budget on Project",
+    async ({ page, state }) => {
+      standIn(state, { reply: {} });
+      const run = await organizedRun(page, state);
+      if (!run.covered_by_budget)
+        throw new Error("The next estimate needs another approval.");
+      const before = (await page.call("workspace_snapshot")).budget;
+      await helper(page, state, "start", "--run", run.id);
+      const result = await organizedEnd(page, state);
+      await page.click("Project");
+      await page.waitText("Project budget · active");
+      const after = (await page.call("workspace_snapshot")).budget;
+      if (
+        result.status !== "complete" ||
+        after.id !== before.id ||
+        after.spent <= before.spent
+      )
+        throw new Error(
+          `The second run did not use the budget: ${result.message}`,
+        );
+      await page.shot(path.join(state.work, "logs", "budget-status.png"));
+      await page.resize(900, 520, {
+        root: state.root,
+        inspect: state.app.inspect,
+      });
+      await page.shot(path.join(state.work, "logs", "budget-status-small.png"));
+      await page.click("Revoke budget");
+      await page.waitText("Project budget · revoked");
+      if ((await page.call("workspace_snapshot")).budget.status !== "revoked")
+        throw new Error("The project still allows spending.");
+    },
+  ],
+];
+
 // An Assistant-led run sends a request for each group in this order and
 // stops at the first the provider fails, so each step lets it one group
 // further by changing what the stand-in does.
@@ -11208,6 +11314,12 @@ export const scenarios = {
     description:
       "An Assistant only project whose assistant translated its first request and declined the second. Lines says the declined lines were declined.",
     steps: () => linesLeftAssistant,
+  },
+  "project-budget": {
+    description:
+      "An Assistant-led Live API project with one budget covering a lost reply and a new estimate for the remaining lines, then revoked from the Project page.",
+    game: "collapsed-line",
+    steps: () => projectBudget,
   },
   "assistant-reorganized": {
     description:

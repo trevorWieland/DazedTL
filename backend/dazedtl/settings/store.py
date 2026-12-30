@@ -120,6 +120,7 @@ class Settings:
             if (
                 not connection["id"]
                 or connection["id"] in identities
+                or not isinstance(connection.get("credential_generation", ""), str)
                 or not connection["runtime_name"]
                 or connection["runtime_name"] in runtime_names
             ):
@@ -1317,6 +1318,12 @@ class Settings:
             "id": identity,
             "name": name,
             "secret": secret,
+            # A budget must not follow a replacement credential even when
+            # both keys use the same saved connection and model. This marker
+            # is private to the profile and independent of the key's bytes.
+            "credential_generation": old.get("credential_generation", "")
+            if old and unchanged
+            else uuid.uuid4().hex,
             "runtime_name": old["runtime_name"] if old else "connection-" + identity,
             "model": old["model"] if old and same_route else "",
             "model_options": old["model_options"] if old and same_route else {},

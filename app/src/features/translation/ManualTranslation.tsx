@@ -43,6 +43,7 @@ import {
   awaitingQuote,
   estimateOutdated,
   latestApiRun,
+  resumeBeforeEstimate,
 } from "./apiRun";
 import { ContextPanel } from "./ContextPanel";
 import { draftsRefusal } from "../../state/documentState";
@@ -188,9 +189,7 @@ function Workspace({
   // requests it has not sent: estimating again would send the lines it still
   // holds a second time. One whose requests may have reached the provider is
   // settled from its run strip in Lines first.
-  const resumable =
-    !!run?.approved &&
-    (["stopped", "interrupted"].includes(run.status) || run.held_back);
+  const resumable = resumeBeforeEstimate(run);
   const unsure = run?.status === "uncertain";
   // An Assistant notes draft holds up only handing a task to an assistant.
   const contextDraft = draftsRefusal(
@@ -212,7 +211,13 @@ function Workspace({
     : state.active
       ? "Wait for the current work to finish."
       : resumable
-        ? "Resume the run first, so its lines aren't sent twice."
+        ? run?.budget_revoked && run.held_back
+          ? "Cancel unsent requests before estimating the remaining lines."
+          : run?.budget_paused && run.held_back
+            ? "Resume the project budget and run first, or cancel unsent requests."
+            : run?.budget_paused || run?.budget_revoked
+              ? "Check the saved run from its strip in Lines first."
+              : "Resume the run first, so its lines aren't sent twice."
         : unsure
           ? "Settle the run from its strip in Lines first."
           : contextDraft;
@@ -383,7 +388,7 @@ function Workspace({
                     title="Text file"
                     state="not_started"
                     guide="manual"
-                    description="Load the file your extractor wrote. Nothing is sent until you approve an estimate."
+                    description="Load the file your extractor wrote. Loading sends nothing."
                   />
                   <ActionList>{format}</ActionList>
                 </>
@@ -501,7 +506,7 @@ function Workspace({
                 options={options}
                 action={action}
                 reestimate={false}
-                waiting="Estimate the cost of the lines without a translation. Nothing is sent until you approve the estimate."
+                waiting="Estimate the cost of the lines without a translation."
               />
             </PageBody>
             <ActionBar feedback={<Feedback dirty={draft.dirty} />}>

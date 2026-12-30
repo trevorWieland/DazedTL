@@ -95,6 +95,8 @@ def advance(
     input_tokens=lambda _: 0,
     commit: Callable[[], AbstractContextManager[Any]] = nullcontext,
     allow_submit=True,
+    fund=lambda items: True,
+    settle=lambda mapping, responses, usage, items: None,
     cancel=False,
     reserve: Callable[[list], AbstractContextManager[bool]],
     sources=None,
@@ -111,6 +113,7 @@ def advance(
     provider's shared token window while it is sent, answering whether they
     fit; each workflow passes its window's rule, which says yes for providers
     without one.
+    `fund` reserves one pending clarification before submission.
     `provider.check_submit()` refuses, before anything is sent, a
     clarification Batch the connection cannot create.
     `sources` maps each request key to its source lines, which excuse a note
@@ -217,6 +220,10 @@ def advance(
                 if not available:
                     return unfinished(waiting_capacity=True)
                 with commit():
+                    if not fund(batch["items"]):
+                        batch["state"] = "failed"
+                        save(path, record)
+                        continue
                     batch["state"] = "sending"
                     save(path, record)
                 try:
@@ -257,6 +264,9 @@ def advance(
         matched = set(part) | {mapping[key] for key in errors if key in mapping}
         if set(part) - set(mapping.values()) or matched != set(mapping.values()):
             return unfinished(uncertain=True)
+        # Reconcile this receipt before another clarification can draw on
+        # the budget. Recovery may collect twice, but settles only once.
+        settle(mapping, part, used, batch["items"])
         batch.update(state="complete", responses=part, usage=used)
         save(path, record)
     merged, total = (

@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from copy import deepcopy
 from functools import partial
@@ -34,6 +35,7 @@ from dazedtl.translation import (
     organize,
     phases,
     progress_report,
+    project_budget,
     publication,
     tool_feedback,
     unit_results,
@@ -684,6 +686,51 @@ class WorkflowTests(unittest.TestCase):
             },
         )
         self.service.accept(self.identity, run, "a/1", receipt)
+
+    def test_a_budget_cannot_send_declined_assistant_only_lines_to_the_api(self):
+        def prepare(mode):
+            selected = self.project.read()
+            self.service.save(
+                self.identity,
+                selected["revision"],
+                {**selected["options"], "mode": mode},
+            )
+            return self.prepared(self.service.compile(self.identity, self.plan_path))
+
+        store = self.service.jobs.store
+        prior = store.record(prepare("batch")["id"])
+        grant = {"limit_cents": 10, "retry_uncertain": False}
+        project_budget.authorize(store, prior, grant)
+        store.give_up(prior)
+        original = prepare("agent")
+        self.service.decline(self.identity, original["id"], "scene", "Declined")
+        quote = self.prepared(self.service.finish(self.identity, original["id"]))
+        self.assertFalse(quote.get("covered_by_budget"))
+        helper = assistant_dispatch(
+            SimpleNamespace(closing=False, translation=self.service),
+            lambda _name, params: self.service.start(**params),
+        )
+        request = {
+            "project_id": self.identity,
+            "run_id": quote["id"],
+            "approval_token": quote["approval_token"],
+        }
+        with patch.object(self.service.jobs, "start") as launch:
+            with self.assertRaisesRegex(ValueError, "Only the user"):
+                helper("translation_start", request)
+            with self.assertRaises(ValueError):
+                self.service.start(**request, budget=grant)
+            launch.assert_not_called()
+            project_budget.pause(self.profile, prior, "Provider unavailable")
+            self.assertNotIn(
+                "budget_paused", self.service.run(self.identity, quote["id"])
+            )
+            self.service.start(**request)
+            launch.assert_called_once()
+        self.assertNotIn("budget_id", store.record(quote["id"]))
+        self.assertEqual(
+            project_budget.view(self.profile, self.identity)["reserved"], 0
+        )
 
     def test_organized_lines_are_translated_declined_finished_and_read_back_by_id(self):
         units = WORK + "/work/source-units.json"
@@ -1760,6 +1807,71 @@ class WorkflowTests(unittest.TestCase):
         ):
             self.service.validate_current(self.identity, frozen, index=0)
 
+    def add_later_request(self):
+        raw = read_json(self.game / self.plan_path)
+        raw["batches"].append(
+            {**raw["batches"][0], "id": "later", "sources": {"later": "いいえ。"}}
+        )
+        raw["batches"][1].update(kinds={"later": "dialogue"}, speakers={"later": None})
+        write_json(self.game / self.plan_path, raw)
+
+    @patch("util.translation.approximate_tokens", len)
+    def test_project_budget_lost_reply_blocks_helper_requote_until_user_resume(self):
+        from dazedtl.translation.runner import Runner
+
+        from scripts import project
+
+        self.add_later_request()
+        run = self.budget_estimate()
+        store = self.service.jobs.store
+        job, plan = store.load(run["id"])
+        project_budget.authorize(
+            store, job, {"limit_cents": 10, "retry_uncertain": False}
+        )
+        provider = Mock()
+        provider.live.side_effect = TimeoutError
+        Runner(store, run["id"], provider, lambda: None).step()
+        provider.live.assert_called_once()
+        self.assertTrue(self.service.run(self.identity, run["id"])["budget_paused"])
+        before = project_budget.view(self.profile, self.identity)
+        first = plan["requests"][0]
+        helper = assistant_dispatch(
+            SimpleNamespace(closing=False, translation=self.service),
+            lambda name, params: getattr(self.service, name)(self.identity, **params),
+        )
+        helper(
+            "resolve_uncertain",
+            {
+                "run_id": run["id"],
+                "batch_id": first["id"],
+                "request_sha256": first["fingerprint"],
+                "retry_reviewed": True,
+            },
+        )
+        held = project_budget.view(self.profile, self.identity)
+        self.assertGreater(held["reserved"], 0)
+        self.assertLess(held["reserved"], before["reserved"])
+        waiting = self.prepared(self.service.compile(self.identity, self.plan_path))
+        self.assertFalse(waiting["covered_by_budget"])
+        with self.assertRaisesRegex(ValueError, "Only the user"):
+            helper("start", {"run_id": waiting["id"]})
+        self.service.budget_update(self.identity, job["budget_id"], revoke=False)
+        covered = self.service.run(self.identity, waiting["id"])
+        self.assertTrue(covered["covered_by_budget"])
+        with (
+            patch.object(project, "call", side_effect=[covered]),
+            patch.object(project.time, "sleep"),
+        ):
+            self.assertEqual(project.wait(self.profile, {}, waiting, 1), covered)
+        with patch.object(self.service.jobs, "start"):
+            helper("start", {"run_id": waiting["id"]})
+        self.assertTrue(store.authorized(store.record(waiting["id"])))
+        store.retire(self.identity)
+        self.assertEqual(
+            project_budget.view(self.profile, self.identity)["reserved"],
+            held["reserved"],
+        )
+
     def test_a_reviewed_uncertain_live_request_frees_the_rest_for_a_new_quote(
         self,
     ):
@@ -1772,12 +1884,7 @@ class WorkflowTests(unittest.TestCase):
         self.service.save(
             self.identity, selected["revision"], {**selected["options"], "mode": "live"}
         )
-        raw = read_json(self.game / self.plan_path)
-        raw["batches"].append(
-            {**raw["batches"][0], "id": "later", "sources": {"later": "いいえ。"}}
-        )
-        raw["batches"][1].update(kinds={"later": "dialogue"}, speakers={"later": None})
-        write_json(self.game / self.plan_path, raw)
+        self.add_later_request()
         run = self.prepared(self.service.compile(self.identity, self.plan_path))
         with self.assertRaisesRegex(ValueError, "Provider execution is disabled"):
             self.service.start(self.identity, run["id"], run["approval_token"])
@@ -1792,6 +1899,36 @@ class WorkflowTests(unittest.TestCase):
         first = plan["requests"][0]
         self.assertEqual(job["states"][first["id"]]["state"], "uncertain")
         self.assertIn("pending", {row["state"] for row in job["states"].values()})
+        # An unrelated quote began a budget after the original approval.
+        # Only the user's review can now release these lines for that grant.
+        raw = read_json(self.game / self.plan_path)
+        raw["batches"] = [
+            {
+                "id": "other",
+                "sources": {"other": "別の話。"},
+                "kinds": {"other": "dialogue"},
+                "speakers": {"other": None},
+            }
+        ]
+        path = WORK + "/work/other.json"
+        write_json(self.game / path, raw)
+        other = self.prepared(self.service.compile(self.identity, path))
+        project_budget.authorize(
+            store,
+            store.record(other["id"]),
+            {"limit_cents": 10, "retry_uncertain": False},
+        )
+        review = assistant_dispatch(
+            SimpleNamespace(closing=False, translation=self.service),
+            lambda _name, _params: self.service.resolve_uncertain(
+                self.identity, run["id"], first["id"], first["fingerprint"], True
+            ),
+        )
+        with self.assertRaisesRegex(ValueError, "no matching project budget"):
+            review("resolve_uncertain", {})
+        self.assertEqual(
+            store.record(run["id"])["states"][first["id"]]["state"], "uncertain"
+        )
         self.service.resolve_uncertain(
             self.identity, run["id"], first["id"], first["fingerprint"], True
         )
@@ -3225,6 +3362,162 @@ class WorkflowTests(unittest.TestCase):
         ):
             ImageService._idle(images, self.identity)
         self.assertNotRegex(str(waits.exception), stop)
+
+    def budget_estimate(self):
+        selected = self.project.read()
+        self.service.save(
+            self.identity, selected["revision"], {**selected["options"], "mode": "live"}
+        )
+        return self.prepared(self.service.compile(self.identity, self.plan_path))
+
+    def test_project_budget_is_user_only_and_followup_checks_the_frozen_settings(self):
+        run = self.budget_estimate()
+        store = self.service.jobs.store
+        options = {"limit_cents": 50, "retry_uncertain": False}
+        request = {"project_id": self.identity, "run_id": run["id"]}
+        approval = {
+            **request,
+            "approval_token": run["approval_token"],
+            "budget": options,
+        }
+        helper = assistant_dispatch(
+            SimpleNamespace(closing=False, translation=self.service),
+            lambda _name, params: self.service.start(**params),
+        )
+        with self.assertRaisesRegex(ValueError, "Only the user"):
+            helper("translation_start", approval)
+        with self.assertRaises(ValueError):
+            self.service.start(**request, budget=options)
+        for invalid in (-1, 0, True, 1.5, 100_000_001):
+            with self.assertRaises(ValueError):
+                self.service.start(
+                    **{**approval, "budget": {**options, "limit_cents": invalid}}
+                )
+        self.assertIsNone(project_budget.view(self.profile, self.identity))
+        with patch.object(self.service.jobs, "start"):
+            self.service.start(**approval)
+            with self.assertRaises(ValueError):
+                self.service.start(**approval)
+        job = store.record(run["id"])
+        self.assertTrue(store.authorized(job))
+        self.assertFalse(project_budget.can_retry_uncertain(self.profile, job))
+        store.give_up(job)
+        next_run = self.prepared(self.service.compile(self.identity, self.plan_path))
+        self.assertTrue(next_run["covered_by_budget"])
+        with patch.object(phases, "preparing", return_value=True):
+            preparing = self.service.run(self.identity, next_run["id"])
+            self.assertTrue(preparing["preparing"])
+            self.assertFalse(preparing.get("covered_by_budget"))
+        request["run_id"] = next_run["id"]
+        connection = self.settings_data["connections"][0]
+        with (
+            patch.dict(connection, {"id": "another"}),
+            patch.dict(self.settings_data, {"active": "another"}),
+            self.assertRaises(ValueError),
+        ):
+            self.assertFalse(
+                self.service.run(self.identity, next_run["id"]).get("covered_by_budget")
+            )
+            helper("translation_start", request)
+        self.assertFalse(store.authorized(store.record(next_run["id"])))
+        with patch.object(self.service.jobs, "start"):
+            helper("translation_start", request)
+        followup = store.record(next_run["id"])
+        self.assertTrue(store.authorized(followup))
+        self.assertEqual(job["budget_id"], followup["budget_id"])
+        for name, value in (("mode", "batch"), ("model", "different")):
+            different = {
+                **followup,
+                "id": "next",
+                "configuration": {**followup["configuration"], name: value},
+            }
+            self.assertFalse(project_budget.covers(self.profile, different))
+        self.assertIsNone(project_budget.view(self.profile, "other"))
+        followup["status"] = "stopped"
+        store.save(followup)
+        project_budget.pause(self.profile, followup, "Provider offline.")
+        with patch.object(self.service.jobs, "start") as launch:
+            with self.assertRaisesRegex(ValueError, "paused"):
+                helper("translation_start", request)
+            launch.assert_not_called()
+            self.service.budget_update(self.identity, job["budget_id"], revoke=True)
+            followup["states"]["scene"]["state"] = "sending"
+            store.save(followup)
+            helper("translation_start", request)
+            launch.assert_called_once()
+
+    def test_project_budget_reservations_survive_races_restarts_and_revocation(self):
+        run = self.budget_estimate()
+        store = self.service.jobs.store
+        job = store.record(run["id"])
+        job["quote"]["cost"] = 0.0100000001
+        options = {"limit_cents": 1, "retry_uncertain": True}
+        with self.assertRaises(ValueError):
+            project_budget.authorize(store, job, options)
+        job["quote"]["cost"] = 0.01
+        project_budget.authorize(store, job, options)
+        self.assertFalse(
+            project_budget.reserve_send(self.profile, job, ["scene"], 0.0100000001)
+        )
+
+        def send(_):
+            return project_budget.reserve_send(
+                self.profile, store.record(run["id"]), ["scene"], 0.006
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sum(pool.map(send, range(2))), 1)
+        job["states"]["scene"]["state"] = "failed"
+        project_budget.account(self.profile, job)
+
+        # No usage receipt. The full attempt stays reserved.
+        def retry(key):
+            return project_budget.reserve_retry(
+                self.profile, job, key, 0.004, ["scene"]
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sum(pool.map(retry, ["a", "b"])), 1)
+        view = project_budget.view(self.profile, self.identity)
+        self.assertEqual((view["reserved"], view["remaining"]), (0.01, 0))
+        project_budget.pause(self.profile, job, "Provider offline.")
+        self.assertFalse(project_budget.authorized(self.profile, job))
+        change = partial(self.service.budget_update, self.identity, view["id"])
+        change(revoke=False)
+        self.assertTrue(project_budget.authorized(self.profile, job))
+        change(revoke=True)
+        self.assertFalse(
+            project_budget.reserve_retry(self.profile, job, "c", 0, ["scene"])
+        )
+        with self.assertRaises(ValueError):
+            change(revoke=False)
+        receipt = next((self.profile / "translation/budgets").glob("*.json"))
+        write_json(
+            receipt, {**read_json(receipt), "status": "active", "limit_cents": 500}
+        )
+        with self.assertRaisesRegex(ValueError, "verified"):
+            project_budget.authorized(self.profile, job)
+
+    def test_project_budget_pauses_after_higher_than_estimated_usage(self):
+        run = self.budget_estimate()
+        job = self.service.jobs.store.record(run["id"])
+        project_budget.authorize(
+            self.service.jobs.store, job, {"limit_cents": 1, "retry_uncertain": False}
+        )
+        self.assertTrue(
+            project_budget.reserve_send(self.profile, job, ["scene"], 0.001)
+        )
+        job["states"]["scene"]["state"] = "accepted"
+        job["usage"] = {"input_tokens": 15_000}
+        job["request_usage"] = {"scene": job["usage"]}
+        for _ in range(2):
+            project_budget.account(self.profile, job)
+        view = project_budget.view(self.profile, self.identity)
+        self.assertEqual(
+            (view["status"], view["spent"], view["reserved"]), ("paused", 0.015, 0)
+        )
+        with self.assertRaises(ValueError):
+            self.service.budget_update(self.identity, view["id"], revoke=False)
 
     def test_an_api_run_answers_its_approval_and_keeps_later_questions(self):
         selected = self.project.read()

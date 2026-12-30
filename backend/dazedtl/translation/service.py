@@ -33,6 +33,7 @@ from dazedtl.storage import write_bytes, write_json
 
 from . import (
     backups,
+    budget_retries,
     checkpoint_records,
     claims,
     delivery,
@@ -48,6 +49,7 @@ from . import (
     originals,
     phases,
     progress_report,
+    project_budget,
     repricing,
     run_compiler,
     screen_proof,
@@ -945,7 +947,7 @@ class Translation:
             record.get("method"),
         )
 
-    def job_views(self, jobs, mode, root, method=None):
+    def job_views(self, jobs, mode, root, method=None, *, newest=None):
         """Saved runs as pages show them. An estimate waiting for approval
         reads as repricing decides: priced again when only its price changed,
         by the current settings or a pricing fix, with an approval token for
@@ -967,16 +969,41 @@ class Translation:
             if any(job.get("method") == MANUAL for job in jobs)
             else None
         )
-        newest = max(
-            (
-                job["created"]
-                for job in jobs
-                if job["kind"] == "translation" and job["quote"] is not None
-            ),
-            default="",
+        newest = (
+            newest
+            if newest is not None
+            else max(
+                (
+                    job["created"]
+                    for job in jobs
+                    if job["kind"] == "translation" and job["quote"] is not None
+                ),
+                default="",
+            )
         )
+        budgets = {}
         for job in jobs:
             view = self.jobs.store.view(job, newest)
+            if job.get("budget_id") or (
+                view["status"] == "ready"
+                and view["quote"]
+                and not view["approved"]
+                and not job.get("finishes")
+            ):
+                project_id = job["project_id"]
+                if project_id not in budgets:
+                    budgets[project_id] = project_budget.view(
+                        self.workspace, project_id
+                    )
+                budget = budgets[project_id]
+                if job.get("budget_id"):
+                    view["budget_revoked"] = (
+                        not budget
+                        or budget["id"] != job["budget_id"]
+                        or budget["status"] == "revoked"
+                    )
+                if budget and not view.get("budget_revoked"):
+                    view["budget_paused"] = budget["status"] == "paused"
             if job["usage"] and (job.get("configuration") or {}).get("model"):
                 view["usage_cost"] = usage_cost(
                     job["usage"],
@@ -1030,6 +1057,17 @@ class Translation:
                     if preparing is None:
                         preparing = phases.preparing(self.workspace, job["project_id"])
                     view["preparing"] = preparing
+                view["supports_uncertain_retry"] = budget_retries.supports_lost(
+                    reading.settings or job.get("configuration") or {}
+                )
+                if (
+                    reading.current
+                    and reading.settings is None
+                    and not view.get("preparing")
+                ):
+                    view["covered_by_budget"] = project_budget.covers(
+                        self.workspace, job
+                    )
             # Its method's pages show it, unless a change to the translations
             # superseded it or it is a Manual run of another file than the
             # one loaded now that has ended; History lists every run.
@@ -1858,9 +1896,21 @@ class Translation:
         self.jobs.reconcile()
         job = self.jobs.store.record(run_id, project_id)
         waiting = job["status"] == "ready" and job["quote"] is not None
-        return self.jobs.store.view(
-            job, self.jobs.store.newest_estimate(project_id) if waiting else ""
-        ) | claims.report(
+        # Keep the helper's approval hints in step with Progress. The
+        # newest estimate may be another run, even on a one-run read.
+        if waiting or job.get("budget_id"):
+            record, project = self.project(project_id)
+            method = record.get("method")
+            [view] = self.job_views(
+                [job],
+                self.run_mode(project, method),
+                project.root,
+                method,
+                newest=self.jobs.store.newest_estimate(project_id) if waiting else "",
+            )
+        else:
+            view = self.jobs.store.view(job)
+        return view | claims.report(
             self.jobs.store, job, helper_command(self.workspace, project_id)
         )
 
@@ -2125,26 +2175,40 @@ class Translation:
             counts[state] = counts.get(state, 0) + 1
         return {"path": relative, "translated": len(translations), "missing": counts}
 
-    def start(self, project_id, run_id, approval_token=""):
+    def budget_update(self, project_id, budget_id, *, revoke):
+        if assistant_request.get():
+            raise ValueError("Only the user can change the project budget.")
+        self.projects.get(project_id)
+        return project_budget.update(
+            self.workspace, project_id, budget_id, revoke=revoke
+        )
+
+    def start(self, project_id, run_id, approval_token="", budget=None):
         job, plan = self.jobs.store.load(run_id, project_id)
         if plan["kind"] != "translation":
             raise ValueError("Use the project operation controls for this job.")
         if job.get("superseded"):
             raise ValueError(job["message"])
         if not self.jobs.store.authorized(job):
-            # Spending is the user's decision, made with the app's own button;
-            # the helper only resumes runs the user approved there.
-            if assistant_request.get():
+            # A helper may spend only against an existing project budget.
+            # It cannot create one or approve an individual estimate, even
+            # with the exact token visible in the run record.
+            helper = assistant_request.get()
+            reviewed = bool(approval_token) and not helper
+            covered = not reviewed and project_budget.covers(self.workspace, job)
+            if helper and (budget is not None or not covered):
                 raise ValueError(
                     "Only the user approves API spending, with the button on DazedTL's Progress tab, which starts the run. Tell them the estimate is ready there, then wait with run --run "
                     + run_id
                     + " --wait <minutes>."
                 )
             self.clean_drafts(project_id)
-            if not approval_token:
-                raise ValueError(
-                    "Review and approve this exact quote before submitting."
-                )
+            if not reviewed:
+                if budget is not None or not covered:
+                    raise ValueError(
+                        "Review and approve this exact quote before submitting."
+                    )
+                approval_token = job["approval_token"]
             if job["status"] != "ready" or job[
                 "created"
             ] < self.jobs.store.newest_estimate(project_id):
@@ -2206,7 +2270,29 @@ class Translation:
             # before it sends anything. Doing it here as well held every other
             # request to the app for as long: 32 s on a user's big plan.
             self.validate_current(project_id, plan, compiled=False)
-            self.jobs.store.authorize(job)
+            if (
+                job.get("configuration") != plan["configuration"]
+                or job.get("method") != plan.get("method")
+                or job.get("finishes") != plan.get("finishes")
+            ):
+                raise ValueError("The estimate changed. Compile and review a new plan.")
+            project_budget.authorize(self.jobs.store, job, budget, reviewed=reviewed)
+        elif budget is not None:
+            raise ValueError(
+                "Only an estimate awaiting approval can start a project budget."
+            )
+        elif (
+            job.get("budget_id")
+            and job["mode"] == "live"
+            and held_back(job)
+            and not project_budget.authorized(self.workspace, job)
+        ):
+            # Launching a worker would turn a stopped run into a failed
+            # send. A Live request still marked sending needs recovery
+            # even after revocation and is never held_back.
+            raise ValueError(
+                "This budget is paused or revoked. Review it in Project status before resuming unsent Live requests."
+            )
         return self.jobs.start(run_id, project_id)
 
     def stop(self, project_id, run_id, cancel_provider=False):
@@ -3169,6 +3255,23 @@ If you won't translate a request, skip it and go on; it stays declined. Use the 
         )
         if not request or job["states"][batch_id]["state"] != "uncertain":
             raise ValueError("Choose the exact unresolved Live request.")
+        if assistant_request.get():
+            budget = project_budget.view(self.workspace, project_id)
+            if job.get("budget_id") or budget and budget["status"] != "revoked":
+                # The original request may predate the project's budget.
+                # Releasing it would let a later grant pay for the same
+                # lines without the user reviewing their possible charge.
+                if (
+                    not budget
+                    or budget["id"] != job.get("budget_id")
+                    or budget["status"] == "revoked"
+                ):
+                    raise ValueError(
+                        "This request has no matching project budget. Ask the user to review the possible charge and allow a new quote in DazedTL."
+                    )
+                # A crash can separate saving the uncertain state from
+                # settling it. Pause before releasing its lines.
+                project_budget.account(self.workspace, job)
         job["states"][batch_id] = {
             "state": "failed",
             "message": REVIEWED,
@@ -3179,8 +3282,8 @@ If you won't translate a request, skip it and go on; it stays declined. Use the 
             status="failed",
             message="Outcome reviewed. Compile and approve a new quote for remaining work.",
         )
-        self.jobs.store.save(job)
-        return self.jobs.store.view(job)
+        self.jobs.store.save_accounted(job)
+        return self.run(project_id, run_id)
 
     def identify(self, project_id, engine, evidence_file):
         self.idle(project_id)

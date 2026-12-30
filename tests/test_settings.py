@@ -25,6 +25,7 @@ from dazedtl.settings.execution import (
 )
 from dazedtl.settings.store import Settings
 from dazedtl.storage import write_json
+from dazedtl.translation import project_budget
 from dazedtl.translation.requests import LINE_KEYS, logical_request
 
 from tests.engine import replaced_modules
@@ -207,9 +208,25 @@ class SettingsTests(unittest.TestCase):
                 (installed["api"], installed["API_PROVIDER"], installed["model"]),
                 (frozen["endpoint"], "openai", model),
             )
+            # The frozen connection ID alone can't distinguish two API
+            # accounts. A rename preserves the grant, replacing a key ends it.
+            workspace = Path(temporary)
+            job = {
+                "id": "job",
+                "project_id": "project",
+                "configuration": frozen,
+                "quote": {"cost": 0.01},
+                "plan_sha256": "plan",
+            }
+            project_budget.authorize(
+                SimpleNamespace(workspace=workspace, authorize=Mock()),
+                job,
+                {"limit_cents": 3, "retry_uncertain": False},
+            )
             view = settings.save_connection(
                 view["revision"], "openrouter", connection_id=identity, name="Renamed"
             )
+            self.assertTrue(project_budget.authorized(workspace, job))
             self.assertEqual(view["connections"][0]["model"], model)
             self.assertEqual(view["connections"][0]["openrouter_host"], "deepinfra")
             reloaded = Settings(temporary, adapter)
@@ -273,6 +290,25 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(configuration(reloaded, "live"), automatic)
             reloaded.prepare_engine("translate")
             self.assertNotIn("openrouterHost", adapter.manual.request_policy)
+            view = reloaded.save_connection(
+                view["revision"],
+                "openrouter",
+                connection_id=identity,
+                secret="different-fixture-key",
+            )
+            self.assertNotIn("credential_generation", str(view))
+            self.assertFalse(
+                project_budget.reserve_send(workspace, job, ["scene"], 0.01)
+            )
+            self.assertEqual(
+                project_budget.view(workspace, "project")["status"], "revoked"
+            )
+            self.assertNotIn(
+                "fixture-router-key",
+                next((workspace / "translation/budgets").glob("*.json")).read_text(
+                    encoding="utf-8"
+                ),
+            )
             view = reloaded.save_connection(
                 view["revision"],
                 "openai",

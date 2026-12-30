@@ -1,7 +1,6 @@
 # Using DazedTL
 
-How to translate a game with DazedTL, step by step.
-To install it, see the [README](../README.md#install).
+[Installation instructions](../README.md#install)
 
 ## Before you start
 
@@ -30,8 +29,11 @@ Wherever it runs, open the game folder in it and give it access to the DazedTL f
   **Change method** on the Project page switches later and keeps your work.
 - **Assistant tasks.** Some steps copy a task for your assistant.
   Paste it in and keep DazedTL open: the results show up by themselves.
-  Copying a task never costs anything.
-- **Costs.** Anything that uses your API key shows an estimate first, and nothing is charged until you approve it.
+  Copying tasks is free.
+- **Costs.** Approve estimates individually or **Set a project budget** for Assistant-led or Manual runs and retries with unchanged settings.
+  Declined **Assistant only** lines need separate approval.
+  Lost Live replies need retry consent, or manual review for Anthropic and PLaMo.
+  Track, resume or revoke in **Project > Status**. Reserved or in-flight requests may still cost money.
 - **Undo.** Every change DazedTL makes to the game is a [checkpoint](#checkpoints-and-undo) you can undo, so nothing needs saving by hand.
 
 Tasks use the same words everywhere:
@@ -52,7 +54,7 @@ Tasks use the same words everywhere:
 | --- | --- | --- |
 | Games | RPG Maker MV, MZ and VX Ace | Any engine |
 | Who translates | Your API key, stage by stage | Your assistant, from one starting prompt, through your API key or by itself |
-| You decide | Each step, with an estimate before any paid work | The options at the start, and each estimate in the API modes |
+| You decide | Each step and estimate | Options and API spending |
 | Your assistant's plan | Used for a few tasks | Used throughout |
 
 Pick Guided steps for an RPG Maker game: you see and control each step.
@@ -181,7 +183,7 @@ Your assistant translates the whole game from one starting prompt.
 4. Keep DazedTL open.
    **Progress** shows each phase and anything that needs you.
    A problem your assistant couldn't fix shows above the patch.
-   In the API modes, approve your assistant's estimate there once its text is ready; it can't spend anything until you do.
+   In API modes, approve the first estimate there.
 5. Use **Release** to build a clean game ZIP or save the patch, even before your assistant finishes: the patch's review lists what's left.
 
 Your assistant also runs [Text QA](#4-check), and for RPG Maker games fits the text to the game's windows, with the playtest for MV and MZ games; the **Text QA** and **Playtest** tabs show the results.
@@ -198,7 +200,7 @@ Your own tools extract the game's text into a translation file and write the tra
 1. On **Text**, load the file your tools wrote: JSON or CSV, one line per message with an ID, its scene, its source text and an empty translation.
    **Save example…** saves a file with every field, which the [translation contract](translation-contract.md#translation-files) describes; lines already translated in the file are kept.
 2. Check **Options**, and the glossary on **Context**.
-3. On **Progress**, click **Estimate cost**, then approve the estimate.
+3. On **Progress**, click **Estimate cost**, then approve or start within budget.
 4. Click **Export translations…** and let your tools write the file into the game.
 
 After the game changes, load a new extraction: lines whose ID and source stay the same keep their translation.

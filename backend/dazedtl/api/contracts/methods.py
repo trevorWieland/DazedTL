@@ -102,6 +102,7 @@ from dazedtl.api.contracts.translation import (
     AssistantReleaseForm,
     AssistantWindowTitle,
     BackupCatalog,
+    BudgetApproval,
     CheckpointChanges,
     CheckpointTimeline,
     GameUpdateStatus,
@@ -117,6 +118,7 @@ from dazedtl.api.contracts.translation import (
     ManualLoad,
     PhaseReply,
     PreparedHandoff,
+    ProjectBudget,
     ProjectOptions,
     ReleaseInspection,
     ReleasePreview,
@@ -582,6 +584,12 @@ class TranslationStartRequest(TypedDict):
     project_id: str
     run_id: str
     approval_token: NotRequired[str]
+    budget: NotRequired[BudgetApproval]
+
+
+class ProjectBudgetRequest(TypedDict):
+    project_id: str
+    budget_id: str
 
 
 class TranslationStopRequest(TypedDict):
@@ -1250,6 +1258,8 @@ METHODS: dict[str, Method] = {
     "translation_release": Method(
         TranslationReleaseRequest, ReleaseInspection, refresh=False
     ),
+    "project_budget_revoke": Method(ProjectBudgetRequest, ProjectBudget),
+    "project_budget_resume": Method(ProjectBudgetRequest, ProjectBudget),
     "translation_start": Method(TranslationStartRequest, TranslationJob),
     "translation_stop": Method(TranslationStopRequest, TranslationJob),
     "translation_accept": Method(

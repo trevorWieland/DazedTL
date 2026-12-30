@@ -1,8 +1,8 @@
 # Translation adapter contract
 
-The interface between DazedTL and the assistant running an Assistant-led translation, for that assistant and engine adapter authors.
-Len's skill and its engine references own translation methodology, the starting prompt and the helper's phase briefs give the assistant its steps, and `scripts/project.py --help`, with each command's `--help`, documents every command.
-No API credentials belong in adapter files or prompts.
+For Assistant-led translators and engine adapter authors.
+Len's skill covers methodology, the starting prompt and phase briefs give the steps, and `scripts/project.py --help` and each command's `--help` describe the helper.
+Keep credentials out of adapters and prompts.
 
 ## Project helper
 
@@ -136,17 +136,18 @@ Progress then offers an API estimate or another assistant for only those.
 
 ## API execution and recovery
 
-- Only the user approves spending, with the button on Progress: `start` resumes only a run approved there, and each compile or organize replaces the estimate waiting.
-- Switching models within the connection, or between Batch and Live, reprices a waiting quote whose requests stay the same; any other settings change outdates it.
-- A quote counts input as Guided's estimate does and output as a multiple of the source ([`OUTPUT_ALLOWANCE`](../backend/dazedtl/engine/util/translation.py)).
-- New runs retry a confirmed refusal once with clarifying context, billed in the selected mode, and a second refusal stays unresolved.
-  A note in place of a line, or the model talking about its task, is a refusal, never game text ([refusals](../backend/dazedtl/translation/refusals.py)).
-- Live and Batch use the same compiled content.
-  Pausing never cancels a remote job; `stop --cancel-provider` cancels what a stopped run has not sent, and a Batch where `can_cancel_provider` allows.
-- Results missing from a finished OpenRouter Batch wait for Retry collection, never sent again, and downloaded results outlive OpenRouter's copy.
-- An uncertain request is never sent again automatically: attach its Batch job with `attach-batch`, or check a Live call at the provider, then `resolve-uncertain --retry-reviewed` frees what remains for a new quote.
-- No estimate quotes a line another run owes ([owed](../backend/dazedtl/translation/jobs.py)); resume or cancel it first.
-  Runs skip lines translated after their quote ([settled](../backend/dazedtl/translation/unit_results.py)).
+- Only the user approves spending. Each compile or organize replaces the waiting estimate.
+  Use `start --run ID` for an approved run or a quote with `covered_by_budget`. Otherwise wait for approval on Progress.
+- Changing models within a connection or switching Live/Batch reprices unchanged requests. Other changes invalidate the estimate.
+- Quotes use Guided's input count and a source-token [output allowance](../backend/dazedtl/engine/util/translation.py).
+- A confirmed [refusal](../backend/dazedtl/translation/refusals.py), including commentary replacing dialogue, gets one paid clarification in the same mode.
+- Project budgets cover Assistant-led and Manual. DazedTL reserves retries, backs off on transient Live failures and stops on persistent errors.
+  Explicit permission allows one possible duplicate Live charge per lost reply, estimated at most $0.05, except for Claude's aggregate token counts and PLaMo's multiple calls.
+  An unresolved Live charge pauses the budget. Only the user can resume it. Check `budget_paused` and `budget_revoked` before starting more work.
+- Pause leaves remote jobs running. `stop --cancel-provider` cancels unsent work and eligible Batches (`can_cancel_provider`).
+  Missing OpenRouter Batch results await Retry collection. Downloaded results persist locally.
+- Never resubmit uncertain work. Use `attach-batch` with the matching job ID. After checking Live usage, `resolve-uncertain --retry-reviewed` releases remaining work for estimation.
+- Resume or cancel [owed](../backend/dazedtl/translation/jobs.py) work before estimating. Runs skip [subsequently translated lines](../backend/dazedtl/translation/unit_results.py).
 
 ## Translation files
 

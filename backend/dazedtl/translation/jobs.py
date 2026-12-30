@@ -378,6 +378,15 @@ class RunStore:
         job.pop("source", None)
         write_json(self.folder(job["id"]) / "job.json", job)
 
+    def save_accounted(self, job):
+        """Save request states before settling them. A worker exit, review
+        or retirement can settle work just as a provider answer can."""
+        self.save(job)
+        if job.get("budget_id"):
+            from . import project_budget
+
+            project_budget.account(self.workspace, job)
+
     def create(self, project_id, plan, quote=None):
         identity = uuid.uuid4().hex
         folder = self.root / identity
@@ -477,18 +486,24 @@ class RunStore:
         self.save(job)
         return job
 
+    @staticmethod
+    def approval_scope(job):
+        # A budget cannot be added to, removed from or swapped on an
+        # approved run. Receipts for individual quotes stay unchanged.
+        return {
+            "run_id": job["id"],
+            "project_id": job["project_id"],
+            "plan_sha256": job["plan_sha256"],
+            "quote_sha256": digest(job["quote"]),
+            **({"budget_id": job["budget_id"]} if job.get("budget_id") else {}),
+        }
+
     def authorize(self, job):
         if job["quote"] is None:
             raise ValueError("API authorization requires a concrete quote.")
         receipt = approval.sealed(
             self.workspace,
-            {
-                "run_id": job["id"],
-                "project_id": job["project_id"],
-                "plan_sha256": job["plan_sha256"],
-                "quote_sha256": digest(job["quote"]),
-                "approved_at": now(),
-            },
+            {**self.approval_scope(job), "approved_at": now()},
         )
         write_json(self.folder(job["id"]) / "authorization.json", receipt)
         # Only the app approves; the assistant learns of it when it next
@@ -503,10 +518,7 @@ class RunStore:
             return False
         receipt = approval.opened(self.workspace, read_json(path, limit=MARKER_LIMIT))
         return receipt is not None and receipt == {
-            "run_id": job["id"],
-            "project_id": job["project_id"],
-            "plan_sha256": job["plan_sha256"],
-            "quote_sha256": digest(job["quote"]),
+            **self.approval_scope(job),
             "approved_at": receipt.get("approved_at"),
         }
 
@@ -526,7 +538,7 @@ class RunStore:
         then sends nothing, and an estimate may quote their lines (owed)."""
         withdraw(job, "Canceled before submission; no request was sent.")
         job.update(status="canceled", message=unsaved_message(job, canceled=True))
-        self.save(job)
+        self.save_accounted(job)
 
     def check_settled(self, project_id):
         """Refuses a change to the project's translations outside a run, such
@@ -572,7 +584,7 @@ class RunStore:
                     message="Your translations changed after this run stopped, so it "
                     "sends nothing more. A new estimate translates the rest.",
                 )
-                self.save(job)
+                self.save_accounted(job)
 
     def list(self, project_id):
         """Every saved run's record, newest first, or only *project_id*'s;
@@ -1049,7 +1061,7 @@ class Jobs:
                     self._stopped(value, "closed")
                     if working:
                         value["status"] = "interrupted"
-                self.store.save(value)
+                self.store.save_accounted(value)
             if scratch(value["id"]).exists():
                 try:
                     lock = WorkspaceLock(self.store.folder(value["id"]))
@@ -1201,7 +1213,7 @@ class Jobs:
                 if _look(job) and self.store.stopped(identity):
                     # A stopped look that ended, or was ended, without a word.
                     self._stopped(job, self.store.stop_reason(identity))
-                self.store.save(job)
+                self.store.save_accounted(job)
             elif self.run_failed and (report := failed_run(job)) is not None:
                 self.run_failed(report)
         if not self.run_failed:

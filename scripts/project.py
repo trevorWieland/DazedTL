@@ -79,7 +79,13 @@ def wait(workspace, params, run, minutes):
     deadline = time.monotonic() + minutes * 60
 
     def state(run):
-        return run["status"], run.get("declined_units", 0)
+        return (
+            run["status"],
+            run.get("declined_units", 0),
+            run.get("covered_by_budget", False),
+            run.get("budget_paused", False),
+            run.get("budget_revoked", False),
+        )
 
     started = state(run)
     # Most operations finish in seconds; long runs settle to one check
@@ -854,7 +860,7 @@ def main():
         child = commands.add_parser(
             name,
             help={
-                "start": "Resume a run the user approved in DazedTL",
+                "start": "Start a quote covered by the user's project budget or resume an approved run",
                 "stop": "Stop a run, only when the user asks you to: a step that waits for a run goes on once it ends",
                 "results": "Write the run's accepted translations by line ID to a file for injection; replies with counts only",
                 "decline": "Assistant only: set aside a request you won't translate so another model can finish it",

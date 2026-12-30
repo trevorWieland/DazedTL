@@ -34,6 +34,7 @@ import {
   latestApiRun,
   outdatedNote,
   priceRange,
+  resumeBeforeEstimate,
   unconfirmedBatch,
 } from "../translation/apiRun.ts";
 
@@ -189,6 +190,10 @@ export const stripNeeded = (strip: Strip | null): strip is Strip =>
  * its row in the Runs list.
  */
 function apiRunControls(run: TranslationJob) {
+  const recoveryOnly = run.budget_paused || run.budget_revoked;
+  const submitted =
+    run.mode === "batch" &&
+    run.batches.some((batch) => batch.state === "submitted");
   const own = run.mode !== "agent" && !run.superseded;
   const attach = run.batches.flatMap((batch, index) =>
     unconfirmedBatch(batch) ? [index] : [],
@@ -198,10 +203,13 @@ function apiRunControls(run: TranslationJob) {
       ? run.issues.filter((issue) => issue.state === "uncertain")
       : [];
   return {
+    recoveryOnly,
+    submitted,
     /** Approve its waiting estimate and start it. */
     approve:
       own &&
       !run.approved &&
+      !run.budget_paused &&
       run.status === "ready" &&
       !run.preparing &&
       !estimateOutdated(run),
@@ -209,6 +217,13 @@ function apiRunControls(run: TranslationJob) {
     resume:
       own &&
       run.approved &&
+      // With spending disabled, still collect a Batch, recover a reply
+      // or finish recording the final result. The worker refuses new sends.
+      (!recoveryOnly ||
+        (!run.held_back &&
+          (resumeBeforeEstimate(run) ||
+            submitted ||
+            (run.mode === "live" && run.counts.sending > 0)))) &&
       !["complete", "uncertain", "canceled", "running", "waiting"].includes(
         run.status,
       ),
@@ -229,6 +244,14 @@ function apiRunControls(run: TranslationJob) {
     /** Whether it may have been billed for work it holds no result of. */
     unsure: !!uncertain.length || run.status === "uncertain" || !!attach.length,
   };
+}
+
+/** The action that starts a run after its cost has been shown. */
+export function startLabel(run: TranslationJob) {
+  if (run.covered_by_budget) return "Start within budget";
+  return run.mode === "live"
+    ? "Approve and start Live"
+    : "Approve and submit Batch";
 }
 
 /**
@@ -280,18 +303,22 @@ export function assistantStrip(
   if (controls.approve)
     actions.push({
       kind: "approve",
-      label: !costInView
-        ? "Approve…"
-        : batch
-          ? "Approve and submit Batch"
-          : "Approve and start Live",
+      label: costInView
+        ? startLabel(run)
+        : run.covered_by_budget
+          ? "Start…"
+          : "Approve…",
       needsYou: true,
       disabled: busy,
     });
   if (controls.resume)
     actions.push({
       kind: "resume",
-      label: "Resume saved run",
+      label: controls.recoveryOnly
+        ? controls.submitted
+          ? "Collect Batch"
+          : "Check saved run"
+        : "Resume saved run",
       needsYou: true,
       disabled: busy,
     });
@@ -344,6 +371,14 @@ export function assistantStrip(
       "Estimate may change",
       "Your assistant is still preparing the text, so this estimate may change.",
     );
+  if (quote && run.budget_paused)
+    return strip(
+      "warning",
+      "Budget paused",
+      "Resume or revoke it in Project › Status.",
+    );
+  if (quote && run.covered_by_budget)
+    return strip("idle", "Ready to start", "Covered by the project budget.");
   if (quote)
     return strip(
       "review",
@@ -509,7 +544,11 @@ function apiRow(
   const [status, outcome] = unsure
     ? [unsure.status, unsure.title]
     : quote
-      ? (["review", "Waiting for approval"] as const)
+      ? run.budget_paused
+        ? (["warning", "Budget paused"] as const)
+        : run.covered_by_budget
+          ? (["idle", "Ready to start"] as const)
+          : (["review", "Waiting for approval"] as const)
       : apiOutcomes[run.status] || (["idle", run.status] as const);
   return {
     run: run.id,

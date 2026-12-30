@@ -24,6 +24,8 @@ import { StatusPanel } from "../../ui/StatusPanel";
 import { Modal } from "../../ui/Modal";
 import { Notice } from "../../ui/Notice";
 import { StepProgress } from "../../ui/StepProgress";
+import { canUseBudget } from "../runs/budget";
+import { BudgetStatus, useBudgetChoice } from "../runs/ProjectBudget";
 import { EstimateCost, RunStrip } from "../runs/RunStrip";
 import { assistantStrip } from "../runs/runsView";
 import type { ProjectLink } from "../guided/workspace/model";
@@ -494,7 +496,7 @@ export function ApiRun({
   untold = false,
   resume = null,
   reestimate = true,
-  waiting = "Your assistant's estimate appears here, and nothing is sent until you approve it.",
+  waiting = "Your assistant's API estimate appears here when the text is ready.",
 }: {
   run: TranslationJob | undefined;
   /** The preparation estimating an outdated run again, if one started. */
@@ -510,9 +512,12 @@ export function ApiRun({
   /** What the panel says before there is an estimate. */
   waiting?: string;
 }) {
+  const choice = useBudgetChoice(run, true);
   if (!run)
     return (
-      <StatusPanel title="API run" state="not_started" description={waiting} />
+      <StatusPanel title="API run" state="not_started" description={waiting}>
+        <BudgetStatus projectId={state.projectId} />
+      </StatusPanel>
     );
   const mode = run.mode === "live" ? "live" : "batch";
   const charged = run.usage.openrouter_cost;
@@ -543,7 +548,7 @@ export function ApiRun({
       progress={modeLabels[mode]}
       strip={
         strip && (
-          <RunStrip projectId={state.projectId} strip={strip} costInView />
+          <RunStrip projectId={state.projectId} strip={strip} inline={choice} />
         )
       }
       description={
@@ -594,7 +599,10 @@ export function ApiRun({
             />
           )
         ) : quote ? (
-          <EstimateCost run={run} />
+          <>
+            <EstimateCost run={run} />
+            {choice.fields}
+          </>
         ) : (
           <>
             <p className="translation-metrics">
@@ -636,6 +644,7 @@ export function ApiRun({
           </>
         )}
       </div>
+      {canUseBudget(run) && <BudgetStatus projectId={state.projectId} />}
     </StatusPanel>
   );
 }

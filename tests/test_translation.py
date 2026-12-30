@@ -19,7 +19,13 @@ from dazedtl.api.contracts.validation import _close_contracts
 from dazedtl.compatibility.translation import TranslationEngine
 from dazedtl.projects.store import SCHEMA_VERSION
 from dazedtl.storage import WorkspaceLock, write_json
-from dazedtl.translation import jobs, organize, unit_reasons, unit_results
+from dazedtl.translation import (
+    jobs,
+    organize,
+    project_budget,
+    unit_reasons,
+    unit_results,
+)
 from dazedtl.translation import results as result_files
 from dazedtl.translation.files import (
     MARKER_LIMIT,
@@ -1927,6 +1933,331 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(provider.calls, 0)
         self.assertIsNotNone(Results(self.game).get(plan["requests"][0]))
         self.assertEqual(self.store.load(job["id"])[0]["status"], "complete")
+
+    def budget_run(
+        self,
+        name,
+        *,
+        lost=False,
+        cents=10,
+        rate=100,
+        mode="live",
+        count=1,
+        route="openai",
+        cost=0.01,
+    ):
+        from dazedtl.translation.refusals import POLICY
+
+        # A fresh profile per case, so both funding and receipts are isolated.
+        store = RunStore(self.root / name)
+        register(store.workspace, "project", self.game)
+        plan = {
+            "version": 1,
+            "kind": "translation",
+            "source": str(self.game),
+            "configuration": {
+                "mode": mode,
+                "provider": route,
+                "protocol": "anthropic" if route == "anthropic" else "openai",
+                "model": "fixture",
+                "rates": {"input": rate, "output": rate},
+                "refusalRetry": POLICY,
+            },
+            "requests": [
+                {
+                    **request(str(i), name),
+                    "params": {"model": "fixture", "messages": []},
+                }
+                for i in range(count)
+            ],
+            "batch_limits": [50, 100000],
+        }
+        job = store.create(
+            "project", plan, {"cost": cost, "route": route, "requests": count}
+        )
+        project_budget.authorize(
+            store, job, {"limit_cents": cents, "retry_uncertain": lost}
+        )
+        return store, job["id"]
+
+    @patch("util.translation.approximate_tokens", lambda text: 10)
+    @patch("dazedtl.translation.budget_retries.time.sleep", lambda seconds: None)
+    def test_budgeted_validation_keeps_each_attempt_and_never_resends_a_saved_result(
+        self,
+    ):
+        store, run = self.budget_run("validation", count=2)
+        provider = LiveProvider()
+        valid = provider.live
+
+        def respond(params):
+            result = valid(params)
+            if provider.calls == 2:
+                result["text"] = "invalid JSON"
+            return result
+
+        provider.live = respond
+        for _ in range(2):
+            Runner(store, run, provider, lambda: None).step()
+        job = store.record(run)
+        self.assertEqual(provider.calls, 3)
+        self.assertEqual(job["status"], "complete")
+        self.assertEqual(job["live_retries"], {"1": ["validation"]})
+        self.assertEqual(job["usage"]["input_tokens"], 15)
+        self.assertEqual(len(list((store.folder(run) / "responses").glob("*.json"))), 3)
+        budget = project_budget.view(store.workspace, "project")
+        self.assertAlmostEqual(budget["spent"], 0.0027)
+        self.assertEqual(budget["reserved"], 0)
+        self.assertFalse(store.authorized({**job, "budget_id": ""}))
+
+    @patch("util.translation.approximate_tokens", lambda text: 10)
+    @patch("dazedtl.translation.budget_retries.time.sleep", lambda seconds: None)
+    def test_lost_live_response_requires_permission_room_and_a_small_quote(self):
+        for name, permission, cents, rate, sends in (
+            ("allowed", True, 10, 100, 2),
+            ("forbidden", False, 10, 100, 1),
+            ("too_large", True, 100, 4000, 1),
+            ("no_room", True, 1, 200, 1),
+        ):
+            with self.subTest(name):
+                store, run = self.budget_run(
+                    name, lost=permission, cents=cents, rate=rate
+                )
+                provider = LiveProvider(TimeoutError())
+                for _ in range(2):
+                    Runner(store, run, provider, lambda: None).step()
+                job = store.record(run)
+                self.assertEqual(job["status"], "uncertain")
+                self.assertEqual(provider.calls, sends)
+                budget = project_budget.view(store.workspace, "project")
+                self.assertGreater(budget["reserved"], 0)
+                self.assertEqual(budget["spent"], 0)
+                self.assertLessEqual(budget["reserved"], cents / 100)
+                self.assertEqual(budget["status"], "paused")
+
+    @patch("util.translation.approximate_tokens", lambda text: 10)
+    @patch("dazedtl.translation.budget_retries.time.sleep", lambda seconds: None)
+    def test_budget_recovery_checks_saved_reply_and_preserves_unknown_cost(self):
+        for saved, revoked in (
+            (False, False),
+            (True, False),
+            (False, True),
+            (True, True),
+        ):
+            store, run = self.budget_run(f"interrupted{saved}{revoked}", lost=True)
+            provider = LiveProvider(KeyboardInterrupt())
+            runner = Runner(store, run, provider, lambda: None)
+            with self.assertRaises(KeyboardInterrupt):
+                runner.step()
+            if saved:
+                write_json(runner.response_path("0"), LiveProvider().live({}))
+            if revoked:
+                project_budget.update(
+                    store.workspace,
+                    "project",
+                    store.record(run)["budget_id"],
+                    revoke=True,
+                )
+            provider.error = None
+            Runner(store, run, provider, lambda: None).step()
+            self.assertEqual(provider.calls, 1 if saved or revoked else 2)
+            self.assertEqual(
+                store.record(run)["status"],
+                "uncertain" if revoked and not saved else "complete",
+            )
+            budget = project_budget.view(store.workspace, "project")
+            self.assertEqual(budget["reserved"] > 0, not saved)
+            self.assertAlmostEqual(
+                budget["spent"], 0 if revoked and not saved else 0.0009
+            )
+
+    @patch("util.translation.approximate_tokens", lambda text: 10)
+    def test_claude_uses_reviewed_quote_floor_and_never_guesses_a_lost_live_price(self):
+        for mode in ("batch", "live"):
+            store, run = self.budget_run(
+                f"claude{mode}",
+                mode=mode,
+                lost=True,
+                route="anthropic",
+                cost=0.06,
+                cents=20,
+            )
+            provider = (LiveProvider if mode == "live" else BatchProvider)(
+                TimeoutError()
+            )
+            Runner(store, run, provider, lambda: None).step()
+            self.assertEqual(provider.calls, 1)
+            self.assertEqual(store.record(run)["status"], "uncertain")
+            self.assertEqual(
+                project_budget.view(store.workspace, "project")["reserved"], 0.06
+            )
+
+    @patch("util.translation.approximate_tokens", lambda text: 10)
+    def test_budget_retries_back_off_and_pause_without_repeating_payment_errors(self):
+        for name, status, attempts in (
+            ("rate_limit", 429, 3),
+            ("auth", 401, 1),
+            ("insufficient_quota", 429, 1),
+        ):
+            store, run = self.budget_run(name, count=2)
+            error = ValueError()
+            error.status_code = status
+            error.body = {"code": name}
+            provider = LiveProvider(error)
+            waits = []
+            with patch("dazedtl.translation.budget_retries.time.sleep", waits.append):
+                Runner(store, run, provider, lambda: None).step()
+            self.assertEqual(provider.calls, attempts)
+            self.assertEqual(bool(waits), attempts > 1)
+            self.assertEqual(store.record(run)["states"]["1"]["state"], "pending")
+            self.assertEqual(
+                project_budget.view(store.workspace, "project")["status"], "paused"
+            )
+
+    @patch("util.translation.approximate_tokens", lambda text: 10)
+    def test_budget_does_not_repeat_an_uncertain_batch_submission(self):
+        store, run = self.budget_run("batch", mode="batch", lost=True)
+        provider = BatchProvider(TimeoutError())
+        for _ in range(2):
+            Runner(store, run, provider, lambda: None).step()
+        self.assertEqual(provider.calls, 1)
+        self.assertEqual(store.record(run)["status"], "uncertain")
+        self.assertGreater(
+            project_budget.view(store.workspace, "project")["reserved"], 0
+        )
+
+    @patch("util.translation.approximate_tokens", lambda text: 10)
+    def test_budget_checks_batch_receipts_before_funding_a_clarification(self):
+        class Provider(BatchProvider):
+            def collect(self, identity, mapping):
+                reply = LiveProvider().live({})
+                if self.calls == 1:
+                    reply.update(
+                        text="I cannot translate this batch.", prompt_tokens=45
+                    )
+                return (
+                    {key: reply for key in mapping.values()},
+                    [],
+                    {"input_tokens": reply["prompt_tokens"], "output_tokens": 4},
+                )
+
+        for cents, expected in ((1, 1), (10, 2)):
+            store, run = self.budget_run(
+                f"batch{cents}", mode="batch", cents=cents, rate=300
+            )
+            provider = Provider()
+            provider.ended = True
+            for _ in range(2):
+                Runner(store, run, provider, lambda: None).step()
+            self.assertEqual(provider.calls, expected)
+            self.assertEqual(
+                store.record(run)["status"], "failed" if cents == 1 else "complete"
+            )
+            self.assertGreater(
+                project_budget.view(store.workspace, "project")["spent"], 0
+            )
+
+    @patch("util.translation.approximate_tokens", lambda text: 10)
+    def test_partial_batch_holds_only_the_unpriced_request(self):
+        class Partial(BatchProvider):
+            def collect(self, identity, mapping):
+                first, second = mapping.values()
+                reply = {**LiveProvider().live({}), "prompt_tokens": 27}
+                return (
+                    {first: reply, second: {"text": reply["text"]}},
+                    [],
+                    {"input_tokens": 27, "output_tokens": 4},
+                )
+
+        store, run = self.budget_run(
+            "partial", mode="batch", count=2, cents=1, rate=200
+        )
+        provider = Partial()
+        provider.ended = True
+        Runner(store, run, provider, lambda: None).step()
+        view = project_budget.view(store.workspace, "project")
+        self.assertEqual(view["status"], "active")
+        self.assertAlmostEqual(view["spent"], 0.0031)
+        # The second request alone still needs its 18 input and 25 output tokens.
+        self.assertAlmostEqual(view["reserved"], 0.0043)
+
+    def test_project_budget_counts_reported_openrouter_charges_per_submission(self):
+        store, run = self.budget_run(
+            "router", mode="batch", count=2, route="openrouter"
+        )
+        job = store.record(run)
+
+        def collect(identity, usage):
+            project_budget.account_batch(store.workspace, job, [identity], {}, usage)
+
+        self.assertTrue(project_budget.reserve_send(store.workspace, job, ["0"], 0.005))
+        collect("0", {"input_tokens": 700})
+        self.assertTrue(project_budget.reserve_send(store.workspace, job, ["1"], 0.005))
+        for _ in range(2):
+            collect("1", {"openrouter_cost": 0.02, "upstream_inference_cost": 0.09})
+        view = project_budget.view(store.workspace, "project")
+        self.assertEqual(
+            (view["spent"], view["reserved"], view["status"]), (0.11, 0.005, "paused")
+        )
+        self.assertFalse(
+            project_budget.reserve_retry(store.workspace, job, "extra", 0.001, ["1"])
+        )
+
+    @patch("util.translation.approximate_tokens", lambda text: 10)
+    def test_original_batch_counts_cannot_settle_a_missing_clarification_receipt(self):
+        class Provider(BatchProvider):
+            def collect(self, identity, mapping):
+                reply = LiveProvider().live({})
+                if self.calls == 1:
+                    reply["text"] = "I cannot translate this batch."
+                    return (
+                        {key: reply for key in mapping.values()},
+                        [],
+                        {"input_tokens": 5, "output_tokens": 4},
+                    )
+                return (
+                    {key: {"text": reply["text"]} for key in mapping.values()},
+                    [],
+                    {},
+                )
+
+        store, run = self.budget_run("missing", mode="batch")
+        provider = Provider()
+        provider.ended = True
+        for _ in range(2):
+            Runner(store, run, provider, lambda: None).step()
+        self.assertEqual(provider.calls, 2)
+        view = project_budget.view(store.workspace, "project")
+        self.assertGreater(view["spent"], 0)
+        self.assertGreater(view["reserved"], 0)
+
+    @patch("util.translation.approximate_tokens", lambda text: 10)
+    def test_stop_or_budget_revocation_during_backoff_prevents_a_retry(self):
+        for action in ("stop", "revoke"):
+            store, run = self.budget_run(action)
+            error = ValueError()
+            error.status_code = 429
+            provider = LiveProvider(error)
+
+            def wait(_seconds):
+                if action == "stop":
+                    store.stop(run, "project")
+                elif (
+                    project_budget.view(store.workspace, "project")["status"]
+                    == "active"
+                ):
+                    project_budget.update(
+                        store.workspace,
+                        "project",
+                        store.record(run)["budget_id"],
+                        revoke=True,
+                    )
+
+            with patch("dazedtl.translation.budget_retries.time.sleep", wait):
+                Runner(store, run, provider, lambda: None).step()
+            self.assertEqual(provider.calls, 1)
+            self.assertEqual(
+                store.record(run)["status"], "stopped" if action == "stop" else "failed"
+            )
 
     def test_failed_or_uncertain_live_call_is_never_retried_implicitly(self):
         import socket

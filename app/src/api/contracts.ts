@@ -1582,6 +1582,21 @@ export type WorkerStart = {
   prompt: string;
 };
 
+export type BudgetApproval = {
+  limit_cents: number;
+  retry_uncertain: boolean;
+};
+
+export type ProjectBudget = BudgetApproval & {
+  id: string;
+  scope: string;
+  status: "active" | "paused" | "revoked";
+  reason: string;
+  spent: number;
+  reserved: number;
+  remaining: number;
+};
+
 export type TranslationJob = {
   id: string;
   project_id: string;
@@ -1595,6 +1610,10 @@ export type TranslationJob = {
   updated: string;
   mode?: "agent" | "live" | "batch" | null;
   quote: TranslationQuote | null;
+  covered_by_budget?: boolean;
+  budget_revoked?: boolean;
+  budget_paused?: boolean;
+  supports_uncertain_retry?: boolean;
   approval_token: string;
   approved: boolean;
   app_approved_at: string | null;
@@ -3872,6 +3891,7 @@ export type GuidedTaskReply = {
 
 export type WorkspaceSnapshot = {
   application: AppState;
+  budget?: ProjectBudget | null;
   assistantTasks: AssistantTaskRecord[];
   guided: GuidedState | null;
   translation: TranslationState | null;
@@ -4279,6 +4299,12 @@ export type TranslationStartRequest = {
   project_id: string;
   run_id: string;
   approval_token?: string;
+  budget?: BudgetApproval;
+};
+
+export type ProjectBudgetRequest = {
+  project_id: string;
+  budget_id: string;
 };
 
 export type TranslationStopRequest = {
@@ -4968,6 +4994,14 @@ export type RpcContract = {
   translation_release: {
     request: TranslationReleaseRequest;
     response: ReleaseInspection;
+  };
+  project_budget_revoke: {
+    request: ProjectBudgetRequest;
+    response: ProjectBudget;
+  };
+  project_budget_resume: {
+    request: ProjectBudgetRequest;
+    response: ProjectBudget;
   };
   translation_start: {
     request: TranslationStartRequest;

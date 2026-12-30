@@ -164,7 +164,7 @@ API Batch work reads `references/api-batch.md` first.
 Reuse the app's API Settings, pricing helpers and supported Batch backend.
 Prepare extraction, shared guidance and source units locally before paid submission; `organize` compiles the requests and the run carries the quote.
 A whole-job price remains unavailable until the complete unit inventory exists; do not label missing prices as $0.
-Present the run's quote in the conversation; the user approves it on DazedTL's Progress tab, which starts the run.
+Present the quote. If `covered_by_budget`, use `start --run ID`. Otherwise wait for approval on DazedTL's Progress tab.
 Changed source, scope, guidance, references or API settings require a fresh estimate; a quote is not a spending cap.
 
 Only an explicit preparation-only request ends with extraction, guidance, request plan and validation plan.

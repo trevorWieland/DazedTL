@@ -42,6 +42,12 @@ export const releaseBuild = <
 const listedRun = (job: TranslationJob) =>
   !job.quote || job.approved || job.status === "ready";
 
+/** Finish a stopped run before estimating its lines again, even if
+ * the final reply was saved just before the interruption. */
+export const resumeBeforeEstimate = (run: TranslationJob | undefined) =>
+  !!run?.approved &&
+  (["stopped", "interrupted"].includes(run.status) || run.held_back);
+
 /** The latest API run the app holds for the assistant. */
 export const latestApiRun = (jobs: TranslationJob[]) =>
   jobs.find(
@@ -108,6 +114,10 @@ export const approvalUntold = (
   assistantSeenAt: string | null,
 ) =>
   !!run?.app_approved_at &&
+  // Every budget-funded run, even one the helper started itself, has a
+  // receipt timestamp and a revocation flag. The quiet-session reminder
+  // on Progress still helps if the assistant actually stops.
+  run.budget_revoked === undefined &&
   !(
     assistantSeenAt &&
     Date.parse(assistantSeenAt) >= Date.parse(run.app_approved_at)

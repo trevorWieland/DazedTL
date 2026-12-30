@@ -17,8 +17,8 @@ Every engine follows the same route: `organize` compiles requests from the extra
 3. Inspect the run and its quote with `run --run ID`.
    Show the model/provider, source units, requests, estimated tokens and cost in the conversation.
    Missing pricing is not a $0 estimate; resolve missing settings or unsupported routes and request only the missing choice or access.
-4. Only the user approves spending, with the button on DazedTL's Progress tab, which starts the run; the helper cannot start a run they have not approved there.
-   Tell the user the estimate is ready there, finish independent work, then wait with `run --run ID --wait MINUTES` until it starts.
+4. Only the user approves spending. When `covered_by_budget` is true, start the quote with `start --run ID` without asking again.
+   Otherwise tell the user the estimate is ready on Progress, finish independent work, then wait with `run --run ID --wait MINUTES` until it starts.
    Each new `organize` replaces the estimate waiting for approval, so organize again only when inputs or API settings changed.
 5. Continue automatically through collection, accepted-result validation, injection, targeted QA and packaging.
    A cost approval is a decision within the run, not a request for a new translation prompt.
@@ -49,4 +49,4 @@ Record submitted/completed/failed request counts and provider wait status separa
 Provider request counters can remain unchanged while work is running; they do not establish completion percentage or a delivery ETA.
 Before provider waits, save progress and job IDs and explain the next checkpoint.
 Wait with the helper's `run --wait` instead of frequent polling, and continue independent work while the provider works.
-Reconcile usage after collection and estimate remaining retries before additional paid work, which the user approves as a new estimate.
+Reconcile usage after collection, estimate only remaining work and follow step 4. Never resubmit an uncertain Batch. If the budget pauses, report the reason and wait for the user.

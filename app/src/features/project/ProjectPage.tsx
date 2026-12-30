@@ -25,6 +25,7 @@ import { AssistantTaskList } from "../assistant/AssistantTaskList";
 import { RecentProjectName } from "./RecentProject";
 import { useAssistantTasks } from "../assistant/useAssistantTasks";
 import type { GuidedProgress, projectAmounts } from "../guided/progress";
+import { BudgetStatus } from "../runs/ProjectBudget";
 import { guidedReview } from "../runs/RunStrip";
 import type { GuidedIntent } from "../guided/workspace/model";
 import { VersionsPanel } from "../translation/VersionsPanel";
@@ -280,6 +281,9 @@ function ProjectStatus({
   return (
     <>
       <PageBody className="project-status">
+        <ActionList>
+          <BudgetStatus projectId={project.id} />
+        </ActionList>
         {beside && active && <JobStatus job={beside} />}
         {!project.available || !project.method ? (
           <ActionList>

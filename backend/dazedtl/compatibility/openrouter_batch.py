@@ -520,8 +520,13 @@ def usage(batch, results):
     )
     if charge is not None:
         totals["openrouter_cost"] = charge
-    if reported.get("is_byok") is True and upstream is not None:
-        totals["upstream_inference_cost"] = upstream
+    if reported.get("is_byok") is True:
+        if upstream is None:
+            # Usage is summed across Batches. Preserve an unknown bill
+            # separately from a zero fee or an explicitly free inference.
+            totals["missing_upstream_charges"] = 1
+        else:
+            totals["upstream_inference_cost"] = upstream
     return totals
 
 

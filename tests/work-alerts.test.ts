@@ -229,6 +229,14 @@ test("Assistant-led alerts come from the assistant, never its helper steps", () 
     alerts.observe(len([{ ...quote, preparing: true }]), 61_500),
     null,
   );
+  assert.equal(
+    alerts.observe(len([{ ...quote, covered_by_budget: true }]), 61_750),
+    null,
+  );
+  assert.equal(
+    alerts.observe(len([{ ...quote, budget_paused: true }]), 61_900),
+    null,
+  );
   assert.deepEqual(alerts.observe(len([quote]), 62_000)?.lines, [
     "An API estimate waits for your approval",
   ]);

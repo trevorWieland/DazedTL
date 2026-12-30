@@ -7,7 +7,7 @@ from dazedtl.api.contracts.guided import GuidedState
 from dazedtl.api.contracts.images import ImageForeignWork, ImageManagerState
 from dazedtl.api.contracts.plugins import PluginForeignWork, PluginState
 from dazedtl.api.contracts.settings import SourceLanguage
-from dazedtl.api.contracts.translation import TranslationState
+from dazedtl.api.contracts.translation import ProjectBudget, TranslationState
 
 type Screen = Literal[
     "project",
@@ -168,6 +168,7 @@ class GuidedTaskReply(TypedDict):
 
 class WorkspaceSnapshot(TypedDict):
     application: AppState
+    budget: NotRequired[ProjectBudget | None]
     assistantTasks: list[AssistantTaskRecord]
     guided: GuidedState | None
     translation: TranslationState | None

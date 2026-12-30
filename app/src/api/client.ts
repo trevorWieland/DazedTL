@@ -2,6 +2,7 @@ import { request } from "./transport";
 import { imagesApi } from "./images";
 import type {
   AssistantReleaseForm,
+  BudgetApproval,
   AssistantTaskKind,
   CompareChoice,
   CompareKind,
@@ -176,8 +177,22 @@ export const api = {
       request("translation_release", { project_id, folder }),
     request: (project_id: string, run_id: string, index: number) =>
       request("translation_request", { project_id, run_id, index }),
-    start: (project_id: string, run_id: string, approval_token = "") =>
-      request("translation_start", { project_id, run_id, approval_token }),
+    start: (
+      project_id: string,
+      run_id: string,
+      approval_token = "",
+      budget?: BudgetApproval,
+    ) =>
+      request("translation_start", {
+        project_id,
+        run_id,
+        approval_token,
+        ...(budget && { budget }),
+      }),
+    revokeBudget: (project_id: string, budget_id: string) =>
+      request("project_budget_revoke", { project_id, budget_id }),
+    resumeBudget: (project_id: string, budget_id: string) =>
+      request("project_budget_resume", { project_id, budget_id }),
     stop: (project_id: string, run_id: string, cancel_provider = false) =>
       request("translation_stop", { project_id, run_id, cancel_provider }),
     finish: (project_id: string, run_id: string) =>

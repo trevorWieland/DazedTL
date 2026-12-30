@@ -17,7 +17,7 @@ from dazedtl.compatibility.batch_window import (
 from dazedtl.compatibility.transmission import answered
 from dazedtl.storage import write_json
 
-from . import unit_results
+from . import budget_retries, project_budget, unit_results
 from .batch_refusals import advance, outline, started
 from .files import digest, read_json
 from .jobs import FAILED_VALIDATION, finished_message, unsaved_message, withdraw
@@ -198,6 +198,10 @@ class Runner:
         self.saved = time.monotonic()
         # Sums of request_usage, kept as rows change; see record_usage.
         self.request_totals = None
+        # Only an interrupted Live send with no receipt can be a candidate
+        # for a lost-response retry on this worker's first pass.
+        self.interrupted = {}
+        self.unfunded = False
 
     def save(self, status=None, message=None):
         if status is not None:
@@ -220,16 +224,63 @@ class Runner:
                 if self.job["states"][sender].get(FAILED_VALIDATION):
                     row[FAILED_VALIDATION] = True
                 self.job["states"][asker] = row
-        self.store.save(self.job)
+        self.store.save_accounted(self.job)
         self.saved = time.monotonic()
 
-    def response_path(self, identity, *, original=False):
-        suffix = (
-            "-clarified"
-            if not original and identity in self.job.get("refusal_retries", {})
-            else ""
-        )
+    def response_path(self, identity, *, attempt=None):
+        # Older clarification receipts keep their original names. Budgeted
+        # runs retain every returned body, including malformed ones.
+        if self.job.get("budget_id"):
+            if attempt is None:
+                attempt = len(self.job.get("live_retries", {}).get(identity, []))
+            suffix = f"-retry-{attempt}" if attempt else ""
+        else:
+            suffix = (
+                "-clarified"
+                if attempt is None and identity in self.job.get("refusal_retries", {})
+                else ""
+            )
         return self.folder / "responses" / (digest(identity) + suffix + ".json")
+
+    def reserve(self, payloads, *, retry="", attempt=1):
+        if not self.job.get("budget_id"):
+            return True
+        return budget_retries.reserve(
+            self.store.workspace,
+            self.job,
+            self.plan["configuration"],
+            [{**self.requests[key], "params": params} for key, params in payloads],
+            retry=retry,
+            attempt=attempt,
+        )
+
+    def account_batch(self, mapping, responses, usage, clarification_items=None):
+        def estimate(ids):
+            rows = [self.requests[identity] for identity in ids]
+            if clarification_items is not None:
+                params = {item["key"]: item["params"] for item in clarification_items}
+                rows = [{**row, "params": params[row["id"]]} for row in rows]
+            return budget_retries.estimate(self.job, self.plan["configuration"], rows)
+
+        project_budget.account_batch(
+            self.store.workspace,
+            self.job,
+            list(mapping.values()),
+            responses,
+            usage,
+            clarification=clarification_items is not None,
+            estimate=estimate,
+        )
+
+    def fund_clarification(self, items):
+        if self.reserve(
+            [(item["key"], item["params"]) for item in items],
+            retry="clarification",
+            attempt=2,
+        ):
+            return True
+        self.unfunded = True
+        return False
 
     def sources(self, identity):
         """The request's source lines under the keys its provider saw."""
@@ -358,17 +409,22 @@ class Runner:
         )
 
         times = [response.get("received_at")]
-        if identity in self.job.get("refusal_retries", {}):
-            original = read_json(self.response_path(identity, original=True))
-            times.insert(0, original.get("received_at"))
-            response = {
-                key: (response.get(key, 0) if type(response.get(key, 0)) is int else 0)
-                + (original.get(key, 0) if type(original.get(key, 0)) is int else 0)
-                for key in set(response) | set(original)
-                if key.endswith("tokens")
-            }
-
         row = uncached_usage(response)
+        # Reread the earlier bodies, never add to the last rollup. Recovery
+        # can replay this step, and a lost response has no body to count.
+        earlier = len(self.job.get("live_retries", {}).get(identity, []))
+        if not self.job.get("budget_id") and identity in self.job.get(
+            "refusal_retries", {}
+        ):
+            earlier = 1
+        for attempt in range(earlier):
+            path = self.response_path(identity, attempt=attempt)
+            if not path.exists() and self.job.get("budget_id"):
+                continue
+            original = read_json(path)
+            times.insert(0, original.get("received_at"))
+            for key, value in uncached_usage(original).items():
+                row[key] += value
         rows = self.job.setdefault("request_usage", {})
         # Recovery records every saved response again, so summing all rows
         # each time would cost the square of a large run's requests.
@@ -413,6 +469,10 @@ class Runner:
             elif response is not None:
                 self.accept(identity, response)
             elif self.job["states"][identity]["state"] == "sending":
+                if self.job.get("budget_id") and self.job["mode"] == "live":
+                    sent = self.job["states"][identity].get("sent_sha256")
+                    if sent:
+                        self.interrupted[identity] = sent
                 self.job["states"][identity] = {
                     "state": "uncertain",
                     "message": "The connection ended without a saved response. Check provider usage before explicitly retrying.",
@@ -482,92 +542,186 @@ class Runner:
         )
         for identity, request in self.requests.items():
             state = self.job["states"][identity]["state"]
+            interrupted = (
+                self.interrupted.get(identity) if state == "uncertain" else None
+            )
             # A request asking another's payload waits for its answer.
-            if state != "pending" or identity in self.sender:
+            if (state != "pending" and not interrupted) or identity in self.sender:
                 continue
-            if self.store.stopped(self.job["id"]):
-                self.save("stopped", "Stopped at a saved request boundary.")
-                return
-            if not self.current():
-                return
             params = request["params"]
-            lines = self.delivered(identity)
+            lines = (
+                self.job.get("delivered", {}).get(identity)
+                if interrupted
+                else self.delivered(identity)
+            )
             # Journaled with the send, so the request shows what was sent.
             if lines:
                 self.job.setdefault("delivered", {})[identity] = lines
                 params = delivered_params(params, lines, request["context"])
             else:
                 self.job.get("delivered", {}).pop(identity, None)
+            # Recovery already checked the saved responses and results.
+            # Never substitute a rebuilt payload for the one that went out.
+            if interrupted and (
+                digest(params) != interrupted
+                or not budget_retries.possible(self.job, identity, params)
+            ):
+                self.finish()
+                return
+            if not self.live_request(
+                identity, params, clarify, "lost" if interrupted else ""
+            ):
+                return
+        self.finish()
+
+    def live_request(self, identity, params, clarify, retry):
+        """Send one request and any allowed retries. A refusal keeps its
+        own one-clarification rule. No attempt can restart the retry limit."""
+        budgeted = bool(self.job.get("budget_id"))
+        history = self.job.get("live_retries", {}).get(identity, [])
+        error = None
+        stopped = partial(self.store.stopped, self.job["id"])
+        while True:
+            attempt = len(history) + 1
+            if retry == "lost":
+                if not budget_retries.supports_lost(self.plan["configuration"]):
+                    self.unresolved_live(
+                        identity,
+                        "This connection has no comparable per-request estimate.",
+                    )
+                    return False
+                if not project_budget.can_retry_uncertain(
+                    self.store.workspace, self.job
+                ):
+                    self.unresolved_live(
+                        identity,
+                        "No active budget permits a possible duplicate charge.",
+                    )
+                    return False
+            if retry and retry != "clarification":
+                self.save(
+                    "running", f"Waiting to retry {identity} (attempt {attempt})."
+                )
+                if not budget_retries.waited(stopped, error, attempt - 1):
+                    self.save("stopped", "Stopped before the next attempt.")
+                    return False
+            if stopped():
+                self.save("stopped", "Stopped at a saved request boundary.")
+                return False
+            if not self.current():
+                return False
+            if retry and budgeted and self.results.get(self.requests[identity]):
+                self.job["states"][identity] = {"state": "accepted", "message": ""}
+                self.answer(identity)
+                self.save()
+                return True
+            if retry == "clarification":
+                params = clarify.begin(identity, params)
+            if not self.reserve([(identity, params)], retry=retry, attempt=attempt):
+                if retry == "clarification":
+                    self.job["refusal_retries"].pop(identity)
+                if retry == "lost":
+                    self.unresolved_live(
+                        identity,
+                        f"The retry needs an estimate of at most ${budget_retries.LOST_LIMIT:.2f} and room in the project budget.",
+                    )
+                else:
+                    self.save("failed", budget_retries.NO_ROOM)
+                return False
+            if budgeted and retry:
+                history = self.job.setdefault("live_retries", {}).setdefault(
+                    identity, []
+                )
+                history.append(retry)
+            message = (
+                "Clarifying the translation context once."
+                if retry == "clarification"
+                else f"Retrying {identity} (attempt {attempt})."
+                if retry
+                else "Translating " + identity
+            )
             self.job["states"][identity] = {
                 "state": "sending",
-                "message": "Awaiting provider response.",
+                "message": message,
+                **({"sent_sha256": digest(params)} if budgeted else {}),
             }
-            self.save("running", "Translating " + identity)
+            self.save("running", message)
             self.first = False
             tries = []
             try:
                 response = self.send_live(params, tries)
             except Exception as exc:  # noqa: BLE001
-                # Only tries that prove it unbilled let it be sent again.
                 status, outcome = transmission.ended(tries, exc)
                 certain = outcome != "maybe"
                 effort = certain and self.refused_effort([exc.__cause__ or exc])
-                self.job["states"][identity] = {
-                    "state": "failed" if certain else "uncertain",
-                    "message": effort
-                    or (
-                        "The provider could not be reached."
-                        if outcome == "unreached"
-                        else (
-                            "Provider rejected the request"
-                            if outcome == "refused"
-                            else "The provider failed the request"
-                        )
-                        + " (HTTP "
-                        + str(status)
-                        + ")."
-                    )
+                state = "failed" if certain else "uncertain"
+                message = effort or (
+                    "The provider could not be reached."
+                    if outcome == "unreached"
+                    else f"Provider rejected the request (HTTP {status})."
+                    if outcome == "refused"
+                    else f"The provider failed the request (HTTP {status})."
                     if certain
-                    else "The request outcome is uncertain. It will not be sent again automatically.",
+                    else "The request outcome is uncertain. Check provider usage before retrying."
+                )
+                if retry == "clarification":
+                    message = "The clarification retry failed. Review the saved request before further paid work."
+                self.job["states"][identity] = {
+                    "state": state,
+                    "message": message,
+                    **({"unbilled": True} if budgeted and certain else {}),
                 }
                 if effort:
                     # Every request of the run carries the same effort, so
                     # Resume would be refused alike (owed).
                     withdraw(self.job, effort, self.sender)
-                self.save(
-                    "failed" if certain else "uncertain",
-                    self.job["states"][identity]["message"],
-                )
-                return
+                elif retry != "clarification" and budget_retries.possible(
+                    self.job, identity, params
+                ):
+                    # A saved provider answer takes precedence over a lost
+                    # return from the send, just as it does on restart.
+                    path = self.response_path(identity)
+                    if not certain and path.is_file():
+                        self.accept(identity, read_json(path))
+                        return True
+                    retry = budget_retries.transport(tries, exc)
+                    if retry:
+                        error = exc
+                        continue
+                self.failed_live(state, message)
+                return False
             self.accept(identity, response)
-            if refused(response, self.sources(identity)) and clarify.allowed(identity):
-                if self.store.stopped(self.job["id"]):
-                    self.save("stopped", "Stopped before the clarification retry.")
-                    return
-                if not self.current():
-                    return
-                params = clarify.begin(identity, params)
-                self.job["states"][identity] = {
-                    "state": "sending",
-                    "message": "Clarifying the translation context once.",
-                }
-                self.save("running", self.job["states"][identity]["message"])
-                tries = []
-                try:
-                    response = self.send_live(params, tries)
-                except Exception as exc:  # noqa: BLE001
-                    certain = transmission.ended(tries, exc)[1] != "maybe"
-                    self.job["states"][identity] = {
-                        "state": "failed" if certain else "uncertain",
-                        "message": "The clarification retry failed. Review the saved request before further paid work.",
-                    }
-                    self.save(
-                        "failed" if certain else "uncertain",
-                        self.job["states"][identity]["message"],
-                    )
-                    return
-                self.accept(identity, response)
-        self.finish()
+            if self.job["states"][identity]["state"] == "accepted":
+                return True
+            if refused(response, self.sources(identity)):
+                if clarify.allowed(identity) and (
+                    not budgeted or budget_retries.possible(self.job, identity, params)
+                ):
+                    retry = "clarification"
+                    continue
+                return True
+            if not budgeted or retry == "clarification":
+                return True
+            if not budget_retries.possible(self.job, identity, params):
+                self.failed_live(
+                    "failed",
+                    "The Live response failed validation. Review the unsaved request before continuing.",
+                )
+                return False
+            retry = "validation"
+            error = None
+
+    def unresolved_live(self, identity, reason):
+        message = (
+            f"No saved Live reply. {reason} Review the possible charge before resuming."
+        )
+        self.job["states"][identity] = {"state": "uncertain", "message": message}
+        self.save("uncertain", message)
+
+    def failed_live(self, state, message):
+        if self.job.get("budget_id"):
+            project_budget.pause(self.store.workspace, self.job, message)
+        self.save(state, message)
 
     def batch(self):
         if not self.job["batches"]:
@@ -752,8 +906,11 @@ class Runner:
                 limits = self.plan["batch_limits"]
                 count = getattr(self.provider, "input_tokens", lambda _: 0)
                 if not journaled:
-                    # The window reads this record, which must show its
-                    # ended job before a clarification asks for room.
+                    # Both the token window and the spending budget must
+                    # see the original job's receipts before a clarification.
+                    if self.job.get("budget_id"):
+                        chunk["usage"] = usage
+                        self.record_batch_usage()
                     self.save()
                 clarify = partial(
                     advance,
@@ -769,6 +926,8 @@ class Runner:
                     limits=limits,
                     input_tokens=count,
                     commit=retry_commit,
+                    fund=self.fund_clarification,
+                    settle=self.account_batch,
                     cancel=cancel,
                     reserve=partial(
                         reserve_run_clarification,
@@ -866,7 +1025,7 @@ class Runner:
                 self.job["states"][item["request"]]["state"] == "failed"
                 for item in chunk["items"]
             ):
-                self.halt(UNSAVED)
+                self.halt(budget_retries.NO_ROOM if self.unfunded else UNSAVED)
                 if not self.several:
                     return
         if self.several:
@@ -1021,6 +1180,12 @@ class Runner:
     def send(self, chunk):
         """Submits the chunk the window holds room for, and whether the pass
         goes on."""
+        if not self.reserve(
+            (item["request"], self.requests[item["request"]]["params"])
+            for item in chunk["items"]
+        ):
+            self.halt(budget_retries.NO_ROOM)
+            return False
         # Durable intent comes before the call, including each exact
         # correlation ID, and before the window's room is released.
         chunk["state"] = "submitting"
@@ -1051,8 +1216,19 @@ class Runner:
                     "message": "Provider rejected submission (HTTP " + str(code) + ")."
                     if certain
                     else "Submission outcome is uncertain; inspect the provider job list.",
+                    **(
+                        {"unbilled": True}
+                        if certain and self.job.get("budget_id")
+                        else {}
+                    ),
                 }
             if certain:
+                if self.job.get("budget_id") and code in {401, 402, 403}:
+                    project_budget.pause(
+                        self.store.workspace,
+                        self.job,
+                        f"The provider rejected the Batch (HTTP {code}). Review the connection and billing.",
+                    )
                 chunk["state"] = "rejected"
                 self.halt("Review the rejected submission.")
             else:
@@ -1104,6 +1280,7 @@ class Runner:
                     "Verify the attached provider job before preparing any retry.",
                 )
                 return None
+            self.account_batch(mapping, responses, usage)
             for identity, response in responses.items():
                 self.accept(identity, response)
             for item in chunk["items"]:
@@ -1115,6 +1292,7 @@ class Runner:
                         + ".",
                     }
             chunk.update(state="complete", usage=usage)
+            self.record_batch_usage()
             if not cancel:
                 self.halt(
                     "The provider batch failed. Review remaining work before paying for a retry."
@@ -1137,6 +1315,7 @@ class Runner:
             chunk["state"] = "unmatched"
             self.unresolved(chunk, UNMATCHED)
             return None
+        self.account_batch(mapping, responses, usage)
         # The provider's message for each errored request, by its ID.
         refused = self.refused_effort(
             errors.values() if isinstance(errors, dict) else ()
@@ -1153,6 +1332,7 @@ class Runner:
                         "message": refused,
                     }
             chunk.update(state="complete", usage=usage)
+            self.record_batch_usage()
             if not cancel:
                 withdraw(self.job, refused, self.sender)
                 self.halt(refused)
@@ -1185,7 +1365,7 @@ class Runner:
         }
         # With several chunks in flight a Batch pass collects the chunks sent
         # beside unconfirmed ones, and sends nothing more (unconfirmed).
-        if uncertain and not (
+        if uncertain - self.interrupted.keys() and not (
             self.several
             and self.plan["configuration"]["mode"] == "batch"
             and uncertain
